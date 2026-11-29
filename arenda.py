@@ -1,23 +1,26 @@
 # -*- coding: utf-8 -*-
 """
-arenda.py — Անշարժ գույք (gortsarq.am + list.am → Telegram).
-Վարձույթ + Վաճառք նույն խմբում, մեկ հերթով։ Միայն սեփականատերերի հայտարարություններ։
+arenda.py — Անշարժ գույք (gortsarq.am + estate.am → Telegram).
+Վարձույթ + Վաճառք նույն խմբում, մեկ հերթով։
 
 Մեկ գործարկում.
  1. Հերթից մեկ գրառում։ Հրապարակում ենք 45 րոպեն մեկ։
- 2. Հավաքում՝ gortsarq.am-ի ամբողջ բաժինը (թարմության պատուհանը՝ 3650 օր),
-    որ հերթը երբեք դատարկ չմնա։
- 3. list.am. LIST_SCOUT = True՝ միայն ստուգում ենք ու լոգում տպում, թե ինչ կա
-    (պատ կա՞, հայտարարություններ գտնվո՞ւմ են)։ Հերթ ոչինչ չի մտնում։
-    LIST_PUBLISH = True՝ list.am-ի հայտարարությունները նույնպես մտնում են հերթ։
+ 2. Հավաքում՝ gortsarq.am-ի ամբողջ բաժինը (թարմության պատուհանը՝ 3650 օր)։
+ 3. Հավաքում՝ estate.am-ի ցանկերը (բնակարաններ և տներ, վարձույթ և վաճառք)։
+ 4. Երկու աղբյուրի հայտարարությունները հերթում հերթագայվում են։
 
-Գործակալության հայտարարությունը (OWNERS_ONLY = True) դեն է նետվում ու հիշվում։
-Չհրապարակվող հայտարարությունը (առանց նկարի կամ առանց վերնագրի) միանգամից դեն է
-նետվում ու հիշվում, որ նորից հերթ չմտնի. բոտը շարունակում է հաջորդով ու չի կանգնում։
+Սեփականատեր / գործակալ.
+ - gortsarq.am. գործակալության հայտարարությունը դեն է նետվում, եթե էջում
+   «Тип собственности» դաշտը նշում է գործակալություն։
+ - estate.am. կայքը սեփականատիրոջը չի նշում, դրա համար աշխատում է
+   մոտավոր կանոն. եթե նույն հեռախոսը երևում է EST_MAX_PER_PHONE-ից ավել
+   հայտարարության մեջ, այն համարվում է գործակալ ու դեն է նետվում։
 
-Հեռախոսը գործարքի էջում փակ է, դրա համար միշտ կցվում է «Связываться» կոճակը։
+Չհրապարակվող հայտարարությունը (առանց նկարի, գնի, հեռախոսի և այլն) միանգամից
+դեն է նետվում ու հիշվում, որ նորից հերթ չմտնի. բոտը շարունակում է հաջորդով։
+
 Նկարները ներբեռնում ենք ինքներս ու ուղարկում ֆայլով. ուղիղ հղումով Telegram-ը
-դրանք չի քաշում։ Նկար չստացվեց՝ գրառումը չի հրապարակվում ու դեն է նետվում։
+դրանք չի քաշում։ Նկար չստացվեց՝ գրառումը չի հրապարակվում։
 """
 import os
 import re
@@ -52,15 +55,18 @@ MAX_SECONDS = 15 * 60
 RESET_ONCE = True         # հին (list.am-ի) հերթը մեկ անգամ մաքրվում է
 TEST = False
 
-OWNERS_ONLY = True        # միայն սեփականատերեր, գործակալություն՝ դեն
+OWNERS_ONLY = True        # գործակալություն՝ դեն (տես վերևի բացատրությունը)
 
-# ---- list.am ----
-LIST_SCOUT = True         # միայն ստուգում ու լոգ (ոչինչ չի հրապարակվում)
-LIST_PUBLISH = False      # True՝ list.am-ի հայտարարությունները մտնում են հերթ
-LIST_BASE = "https://www.list.am"
-# բաժնի համարները գրված են հիշողությամբ, լոգը ցույց կտա՝ ճի՞շտ են թե ոչ
-LIST_CATS = [("56", "rent"), ("60", "sale")]
-LIST_MAX_PAGES = 2
+# ---- estate.am ----
+EST_PUBLISH = True        # False՝ estate.am-ի հայտարարությունները հերթ չեն մտնում
+EST_SCOUT = True          # True՝ լոգում տպում ենք մեկ նմուշ ամեն ցանկից
+EST_BASE = "https://www.estate.am"
+EST_LISTS = [("rent", "/ru/listing/link?contract=rent&type=1"),
+             ("sale", "/ru/listing/link?contract=sale&type=1"),
+             ("rent", "/ru/listing/link?contract=rent&type=2"),
+             ("sale", "/ru/listing/link?contract=sale&type=2")]
+EST_MAX_PAGES = 3
+EST_MAX_PER_PHONE = 2
 
 BASE = "https://gortsarq.am"
 
@@ -100,27 +106,37 @@ BLOCKED = ("just a moment", "performing security verification",
            "checking your browser", "enable javascript", "captcha",
            "are you a human")
 
-# list.am-ի համար՝ միայն ուժեղ նշանները համարում ենք պատ
-LIST_STRONG = ("just a moment", "performing security verification",
-               "checking your browser", "are you a human")
-LIST_WEAK = ("captcha", "enable javascript")
-AGENCY_WORDS = ("агентств", "agency", "գործակալ", "риелтор", "realtor")
-BAD_IMG = ("logo", "icon", "sprite", "avatar", "favicon", "banner", "flag",
-           "appstore", "googleplay", "/static/")
+# estate.am-ի համար՝ միայն ուժեղ նշանները համարում ենք պատ
+WALL_MARKS = ("just a moment", "performing security verification",
+              "checking your browser", "are you a human")
 
 ITEM_RE = re.compile(r"https://gortsarq\.am/ru/(\d+)p-[^)\]\s\"'>]+")
 PHOTO_RE = re.compile(r"https://gortsarq\.am/images/detailed/\d+/[^)\]\s\"'>]+")
 DATE_RE = re.compile(r"\d{2}\.\d{2}\.\d{4}")
 PRICE_RE = re.compile(r"([\d][\d ,.]*)\s*(֏|\$|€)")
-PRICE_RE2 = re.compile(r"(֏|\$|€)\s*([\d][\d ,.]*)")
 AREA_RE = re.compile(r"(\d{2,4}(?:[.,]\d+)?)\s*"
                      r"(?:քմ|ք\.մ|ք\. մ|кв\.?\s*մ|кв\.?\s*м\.?|м²|m2)", re.I)
 FLOOR_RE = re.compile(r"(\d{1,3})\s*/\s*(\d{1,3})\s*(?:հարկ|этаж)", re.I)
-ROOMS_RE = re.compile(r"(\d)\s*-?\s*(?:комн|room|սենյակ|սենյ)", re.I)
 ZALOG_RE = re.compile(r"(?:залог|предоплат\w*)[^\n.;]{0,45}", re.I)
 KOM_RE = re.compile(r"коммунал\w*[^\n.;]{0,45}", re.I)
 MASK_RE = re.compile(r"\(?\s*0?\s*x{2,}[\s\-x]*x{2,}\s*\)?", re.I)
-IMG_RE = re.compile(r"https?://[^\"'\s<>()\\]+?\.(?:jpe?g|webp|png)", re.I)
+ARM_RE = re.compile(r"[\u0531-\u058F]")
+
+# estate.am
+EST_AD_RE = re.compile(
+    r"""href=["']((?:https?://(?:www\.)?estate\.am)?/(?:ru|en)/[^"'\s<>]*?-d(\d+))"""
+    r"""(?:\?[^"'\s<>]*)?["']""")
+EST_IMG_RE = re.compile(
+    r"https://pic\.estate\.am/image/[0-9a-f]{2}/[0-9a-f]{2}/([0-9a-f]{32})"
+    r"(?:_d\d+w\d+h\d+)?\.jpg")
+EST_PRICE_RE = re.compile(
+    r"(Аренда|Продажа|Rent|Sale)\s*[-–:]?\s*([\d][\d ,.]*)\s*(Դ|֏|\$|€)")
+EST_ASK_RE = re.compile(
+    r"(Аренда|Продажа|Rent|Sale)\s*[-–:]?\s*(Договорная|по договор\w*|on request)", re.I)
+EST_AREA_RE = re.compile(
+    r"(\d{2,4}(?:[.,]\d+)?)\s*(?:м\^2|м²|m2|m\^2|кв\.?\s*м|sq\.?\s*m)", re.I)
+EST_FLOOR_RE = re.compile(r"(?:Этаж|floor)\s*(\d{1,3})\s*/\s*(\d{1,3})", re.I)
+EST_ROOMS_RE = re.compile(r"(\d+)\s*(?:комнат|room)", re.I)
 
 # ---------- ընդհանուր ----------
 
@@ -137,6 +153,11 @@ def last_days(n):
 def scrub(text):
     return " ".join(MASK_RE.sub(" ", text or "").split())
 
+def no_label(s):
+    """«Залог один месяц» → «один месяц» (պիտակը արդեն կա գրառման մեջ)։"""
+    return re.sub(r"^(?:залог|предоплат\w*|коммунал\w*)\s*[:\-–]?\s*", "",
+                  (s or "").strip(), flags=re.I).strip()
+
 def esc(s):
     return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -146,6 +167,46 @@ def low1(s):
 
 def list_url(cat, page):
     return f"{BASE}/ru/{cat}/" if page == 1 else f"{BASE}/ru/{cat}/?page={page}"
+
+def ru_val(sess, s):
+    """Հայերեն արժեքը թարգմանում ենք, որ ռուսերեն գրառման մեջ հայերեն չմնա։"""
+    if s and ARM_RE.search(s):
+        try:
+            t = scrub(translate(sess, s))
+            if t:
+                return t
+        except Exception:
+            pass
+    return s
+
+def tidy_desc(s):
+    s = " ".join((s or "").split())
+    s = re.sub(r"\s*\*\s+", " • ", s)
+    return s.strip(" •")
+
+def drop_tail(s):
+    """Վերջում մնացած կիսատ «Պիտակ:» հատվածը հանում ենք։"""
+    m = re.search(r"(?:^|[.!?]\s+)([^.!?]{1,60}:)\s*$", s)
+    if m:
+        s = s[:m.start(1)].rstrip()
+    return s
+
+def cut_text(s, n):
+    """Կտրում ենք նախադասության վերջում, ոչ թե կիսատ։"""
+    s = (s or "").strip()
+    if len(s) <= n:
+        return drop_tail(s)
+    part = s[:n]
+    best = max(part.rfind(". "), part.rfind("! "), part.rfind("? "),
+               part.rfind("; "))
+    if best >= n * 0.5:
+        part = part[:best + 1]
+    else:
+        sp = part.rfind(" ")
+        if sp > 0:
+            part = part[:sp]
+        part = part.rstrip(" ,;:-—•") + "…"
+    return drop_tail(part)
 
 # ---------- ցանց ----------
 
@@ -190,12 +251,21 @@ def fetch(sess, url):
     return ""
 
 def thumb_urls(u):
-    """Մեկ նկարի տարբերակները՝ սկզբում մանրը, վերջում՝ ամբողջականը։"""
-    out = []
+    """gortsarq նկարի տարբերակները՝ սկզբում բնօրինակը (մանրերը 404 են տալիս)։"""
+    out = [u]
     if "/images/detailed/" in u:
         tail = u.split("/images/detailed/", 1)[1]
-        for size in ("480/480", "800/800", "1024/1024"):
+        for size in ("1024/1024", "800/800", "480/480"):
             out.append(f"{BASE}/images/thumbnails/{size}/detailed/{tail}")
+    return out
+
+def est_variants(u):
+    """estate.am նկարի տարբերակները՝ սկզբում ավելի մեծերը, վերջում՝ ինչպես կա։"""
+    out = []
+    for size in ("1024h768", "800h600"):
+        v = re.sub(r"_d(\d+)w\d+h\d+", lambda m: f"_d{m.group(1)}w{size}", u)
+        if v != u and v not in out:
+            out.append(v)
     out.append(u)
     return out
 
@@ -212,7 +282,8 @@ def img_ok(r):
     return not b.lstrip()[:1] == b"<"
 
 def bytes_from(sess, url, ref):
-    """Նկարի բայթերը՝ ուղիղ Referer-ով, հետո proxy-ներով, հետո փոխանցիչով։"""
+    """Նկարի բայթերը՝ ուղիղ Referer-ով, հետո proxy-ներով, հետո փոխանցիչով։
+    404-ի դեպքում նկարը պարզապես չկա, proxy-ներով չենք փորձում (ժամանակ է կորչում)։"""
     h = dict(HDRS)
     h["Referer"] = ref or BASE + "/"
     h["Accept"] = "image/avif,image/webp,image/jpeg,image/*,*/*;q=0.8"
@@ -222,6 +293,8 @@ def bytes_from(sess, url, ref):
         if img_ok(r):
             return r.content
         print(f" նկար ուղիղ {r.status_code}, {len(r.content or b'')} բայթ")
+        if r.status_code in (404, 410):
+            return None
     except Exception as e:
         print(f" նկար ուղիղ սխալ {type(e).__name__}")
 
@@ -308,6 +381,10 @@ def item_data(sess, path, kind):
         md = md[:cut]
 
     v = specs(md)
+    for k in ("животные", "дети", "состояние", "отопление", "застройка",
+              "коммерция", "участок"):
+        if v.get(k):
+            v[k] = ru_val(sess, v[k])
 
     photos = []
     for m in PHOTO_RE.finditer(md):
@@ -380,10 +457,10 @@ def item_data(sess, path, kind):
     if kind == "rent" and desc:
         m = ZALOG_RE.search(desc)
         if m:
-            zalog = scrub(m.group(0))[:45]
+            zalog = no_label(scrub(m.group(0))[:45])
         m = KOM_RE.search(desc)
         if m:
-            kom = scrub(m.group(0))[:45]
+            kom = no_label(scrub(m.group(0))[:45])
 
     who = (v.get("кто") or "").strip().lower()
     agency = who.startswith(AGENCY_PREFIXES)
@@ -392,7 +469,8 @@ def item_data(sess, path, kind):
          "district": district, "area": area, "area_land": area_land,
          "floor": floor, "state": state, "zalog": zalog, "kom": kom,
          "specs": v, "otype": otype, "photos": photos[:10],
-         "url": BASE + path, "kind": kind, "who": who, "agency": agency}
+         "url": BASE + path, "kind": kind, "who": who, "agency": agency,
+         "phone": "", "src": "gortsarq"}
 
     print(f" {path}: նկար {len(photos)}, տիպ {otype or '—'}, գին «{price}», "
           f"նկարագրություն {len(desc)}, տեսակ {kind}, սեփականություն «{who or '—'}»")
@@ -462,13 +540,21 @@ def make_caption(sess, d):
         lines.append("👤 Собственник")
     elif who.startswith("аген"):
         lines.append("🏢 Агентство")
+    if d.get("phone"):
+        lines.append("📞 " + esc(d["phone"]))
 
     cap = "\n".join(lines)
-    if d["desc"]:
-        cap += "\n\n" + esc(d["desc"][:600])
+    desc = tidy_desc(d["desc"])
+    room = 1024 - len(cap) - 2
+    if desc and room > 80:
+        t = cut_text(desc, min(600, room))
+        while t and len(esc(t)) > room:
+            t = cut_text(t, len(t) - 25) if len(t) > 25 else ""
+        if t:
+            cap += "\n\n" + esc(t)
     return cap[:1024]
 
-# ---------- list.am ----------
+# ---------- estate.am ----------
 
 def meta(page, prop):
     """<meta property="og:..." content="..."> արժեքը։"""
@@ -488,217 +574,231 @@ def html_text(page):
     t = re.sub(r"(?s)<[^>]+>", " ", t)
     return " ".join(unescape(t).split())
 
-def find_price(text):
-    num, cur = "", ""
-    m = PRICE_RE.search(text)
-    if m:
-        num, cur = m.group(1), m.group(2)
-    else:
-        m = PRICE_RE2.search(text)
-        if m:
-            cur, num = m.group(1), m.group(2)
-    num = " ".join(re.sub(r"[.,]00$", "", num.strip(" ,.")).split())
-    if num and re.search(r"[1-9]", num):
-        return num + " " + cur
-    return ""
-
-def list_ids(text):
-    out, seen = [], set()
-    for m in re.finditer(r"/item/(\d{5,})", text or ""):
-        iid = m.group(1)
-        if iid not in seen:
-            seen.add(iid)
-            out.append(iid)
-    return out
-
-def list_page_url(cat, page):
-    if page == 1:
-        return f"{LIST_BASE}/ru/category/{cat}"
-    return f"{LIST_BASE}/ru/category/{cat}/{page}"
-
-def fetch_list(sess, url):
-    """list.am-ի էջը՝ (տեքստ, ձև)։ Պատ կամ սխալ լինի՝ տեքստը դատարկ է։"""
+def est_fetch(sess, url):
+    """estate.am-ի էջը՝ հում HTML։ Պատ կամ սխալ լինի՝ դատարկ տող։"""
     try:
         r = sess.get(url, headers=HDRS, timeout=25)
         low = (r.text or "").lower()
-        strong = [b for b in LIST_STRONG if b in low]
-        weak = [b for b in LIST_WEAK if b in low]
-        print(f" list.am ուղիղ {r.status_code}, {len(r.text)} նշան, "
+        strong = [b for b in WALL_MARKS if b in low]
+        print(f" estate.am {r.status_code}, {len(r.text)} նշան, "
               f"server={r.headers.get('server')}, "
               f"cf-ray={'այո' if r.headers.get('cf-ray') else 'ոչ'}, "
-              f"պատի նշաններ={strong}, թույլ նշաններ={weak}")
+              f"պատի նշաններ={strong}")
         if r.status_code == 200 and len(r.text) > 1500 and not strong:
-            return r.text, "direct"
+            return r.text
     except Exception as e:
-        print(f" list.am ուղիղ սխալ {type(e).__name__}")
+        print(f" estate.am սխալ {type(e).__name__}")
+    return ""
 
-    key = os.environ.get("JINA_KEY", "")
-    if key:
-        try:
-            h = dict(HDRS)
-            h["x-engine"] = "browser"
-            h["Authorization"] = "Bearer " + key
-            r = sess.get("https://r.jina.ai/" + url, headers=h, timeout=60)
-            low = (r.text or "").lower()
-            print(f" list.am jina {r.status_code}, {len(r.text)} նշան")
-            if (r.status_code == 200 and len(r.text) > 1500
-                    and not any(b in low for b in LIST_STRONG)):
-                return r.text, "jina"
-        except Exception as e:
-            print(f" list.am jina սխալ {type(e).__name__}")
+def est_ads(text):
+    """Ցանկի էջից հայտարարությունների (id, path) զույգերը՝ առանց կրկնության։"""
+    out, seen = [], set()
+    for m in EST_AD_RE.finditer(text or ""):
+        iid = m.group(2)
+        if iid in seen:
+            continue
+        seen.add(iid)
+        path = re.sub(r"^https?://(?:www\.)?estate\.am", "", m.group(1))
+        out.append((iid, path))
+    return out
 
-    for p in ("https://api.allorigins.win/raw", "https://api.codetabs.com/v1/proxy"):
-        try:
-            r = sess.get(p, params={"url": url}, headers=HDRS, timeout=40)
-            low = (r.text or "").lower()
-            print(f" list.am proxy {r.status_code}, {len(r.text)} նշան")
-            if (r.status_code == 200 and len(r.text) > 1500
-                    and not any(b in low for b in LIST_STRONG)):
-                return r.text, "proxy"
-        except Exception as e:
-            print(f" list.am proxy սխալ {type(e).__name__}")
-    return "", ""
+def est_next_url(text, n):
+    m = re.search(r"""href=["']([^"']*[?&]page=%d)["']""" % n, text or "")
+    if not m:
+        return ""
+    u = unescape(m.group(1))
+    if u.startswith("/"):
+        u = EST_BASE + u
+    return u
 
-def list_parse(text, url, kind, how):
-    """list.am-ի հայտարարության էջից հավաքում ենք դաշտերը (og-թեգերով)։"""
+def est_price(vis):
+    m = EST_PRICE_RE.search(vis)
+    if m:
+        num = " ".join(re.sub(r"[.,]00$", "", m.group(2).strip(" ,.")).split())
+        if re.fullmatch(r"\d{1,3}(?:,\d{3})+", num):
+            num = num.replace(",", " ")
+        if re.search(r"[1-9]", num):
+            cur = "֏" if m.group(3) in ("Դ", "֏") else m.group(3)
+            return num + " " + cur
+    if EST_ASK_RE.search(vis):
+        return "Договорная"
+    return ""
+
+def est_parse(text, url, kind):
+    """estate.am-ի հայտարարության էջից հավաքում ենք դաշտերը։"""
     title = meta(text, "og:title")
-    if not title:
-        m = re.search(r"^Title:\s*(.+)$", text, re.M)
-        if m:
-            title = m.group(1).strip()
     if not title:
         m = re.search(r"(?is)<title[^>]*>(.*?)</title>", text)
         if m:
             title = " ".join(unescape(m.group(1)).split())
-    desc = meta(text, "og:description") or meta(text, "description")
+    desc = meta(text, "og:description")
+    vis = html_text(text)
 
-    if how == "jina":
-        vis = " ".join(text.split())
-    else:
-        vis = html_text(text)
+    photos, seen = [], set()
+    for m in EST_IMG_RE.finditer(text):
+        if m.group(1) in seen:
+            continue
+        seen.add(m.group(1))
+        photos.append(m.group(0))
 
-    photos = []
-    ogi = meta(text, "og:image")
-    if ogi and not any(b in ogi.lower() for b in BAD_IMG):
-        photos.append(ogi)
-    for m in IMG_RE.finditer(text):
-        u = m.group(0)
-        low = u.lower()
-        if "list.am" not in low:
-            continue
-        if any(b in low for b in BAD_IMG):
-            continue
-        if u not in photos:
-            photos.append(u)
+    phone = ""
+    m = re.search(r"tel:\s*(\+?[\d\s()\-]{8,20})", text)
+    if m:
+        phone = " ".join(m.group(1).split())
+    if not phone:
+        m = re.search(r"(\+374[\s\d()\-]{8,14}\d)", vis)
+        if m:
+            phone = " ".join(m.group(1).split())
 
     title_c = scrub(title)
-    desc_c = scrub(desc)
-    head = title_c + " " + desc_c + " " + vis[:3000]
+    head = title_c + " " + vis[:3000]
 
-    price = find_price(title_c + " " + vis[:3000])
-    if not price and re.search(r"Договорная|Պայմանագրային", vis[:3000]):
-        price = "Договорная"
+    km = re.search(r"(Аренда|Продажа|Rent|Sale)\s*[-–:]\s*[\d]", vis)
+    if km:
+        kind = "rent" if km.group(1) in ("Аренда", "Rent") else "sale"
+
+    price = est_price(vis[:3000])
 
     area = ""
-    m = AREA_RE.search(head)
+    m = EST_AREA_RE.search(head)
     if m:
         area = m.group(1).replace(",", ".") + " м²"
 
     floor = ""
-    m = FLOOR_RE.search(head)
+    m = EST_FLOOR_RE.search(head)
     if m:
         floor = m.group(1) + "/" + m.group(2)
 
     rooms = ""
-    m = ROOMS_RE.search(title_c + " " + desc_c)
+    m = EST_ROOMS_RE.search(head)
     if m:
         rooms = m.group(1)
 
     low_t = title_c.lower()
-    if re.search(r"квартир|apartment|բնակարան", low_t):
+    if re.search(r"квартир|apartment", low_t):
         otype = "Квартира"
-    elif re.search(r"\bдом\b|house|տուն|առանձնատուն|коттедж", low_t):
+    elif re.search(r"\bдом\b|house|особняк|коттедж|cottage", low_t):
         otype = "Дом"
     else:
         otype = ""
 
-    ag = [w for w in AGENCY_WORDS if w in vis.lower()]
+    parts = [p.strip() for p in title_c.split(",") if p.strip()]
+    place = ", ".join(parts[2:]) if len(parts) >= 3 else ""
+    district = parts[2] if len(parts) >= 4 else ""
+
+    desc_c = scrub(desc)
+    zalog = kom = ""
+    if kind == "rent" and desc_c:
+        m = ZALOG_RE.search(desc_c)
+        if m:
+            zalog = no_label(scrub(m.group(0))[:45])
+        m = KOM_RE.search(desc_c)
+        if m:
+            kom = no_label(scrub(m.group(0))[:45])
 
     v = {}
     if rooms:
         v["комнат"] = rooms
 
-    return {"title": title_c, "price": price, "desc": desc_c, "place": "",
-            "district": "", "area": area, "area_land": "", "floor": floor,
-            "state": "", "zalog": "", "kom": "", "specs": v, "otype": otype,
-            "photos": photos[:10], "url": url, "kind": kind,
-            "who": ", ".join(ag), "agency": bool(ag), "how": how}
+    return {"title": title_c, "price": price, "desc": desc_c, "place": place,
+            "district": district, "area": area, "area_land": "", "floor": floor,
+            "state": "", "zalog": zalog, "kom": kom, "specs": v, "otype": otype,
+            "photos": photos[:10], "url": url, "kind": kind, "who": "",
+            "agency": False, "phone": phone, "src": "estate"}
 
-def list_item_data(sess, iid, kind):
-    url = f"{LIST_BASE}/ru/item/{iid}"
-    text, how = fetch_list(sess, url)
+def est_item_data(sess, path, kind):
+    url = path if path.startswith("http") else EST_BASE + path
+    text = est_fetch(sess, url)
     if not text:
         return None
-    d = list_parse(text, url, kind, how)
+    d = est_parse(text, url, kind)
     if d["desc"] and not has_cyr(d["desc"]):
         try:
             d["desc"] = scrub(translate(sess, d["desc"]))
         except Exception:
             pass
-    print(f" list {iid}: նկար {len(d['photos'])}, տիպ {d['otype'] or '—'}, "
-          f"գին «{d['price']}», նկարագրություն {len(d['desc'])}, "
-          f"գործակալության նշաններ «{d['who'] or '—'}»")
+    if d["place"] and not has_cyr(d["place"]):
+        try:
+            d["place"] = fix_place(scrub(translate(sess, d["place"])))
+            parts = [p.strip() for p in d["place"].split(",") if p.strip()]
+            d["district"] = parts[0] if len(parts) >= 2 else ""
+        except Exception:
+            pass
+    print(f" estate {path[-40:]}: նկար {len(d['photos'])}, տիպ {d['otype'] or '—'}, "
+          f"գին «{d['price']}», մակերես «{d['area']}», հեռախոս «{d['phone'] or '—'}», "
+          f"նկարագրություն {len(d['desc'])}, տեսակ {d['kind']}")
     return d
 
-def scout_item(sess, iid, kind):
-    """Միայն լոգի համար. ցույց ենք տալիս, թե ինչ ենք կարդում հայտարարությունից։"""
-    url = f"{LIST_BASE}/ru/item/{iid}"
-    text, how = fetch_list(sess, url)
-    if not text:
-        print(f" list.am նմուշ {iid}: էջը չբացվեց")
-        return
-    d = list_parse(text, url, kind, how)
-    print(f" list.am նմուշ {iid}: ձև {how}, վերնագիր «{d['title'][:90]}»")
-    print(f"   գին «{d['price']}», մակերես «{d['area']}», "
-          f"սենյակ «{d['specs'].get('комнат', '')}», տիպ «{d['otype'] or '—'}», "
-          f"նկար {len(d['photos'])}")
-    print(f"   նկարագրություն: {d['desc'][:120]}")
-    print(f"   գործակալության նշաններ: {d['who'] or 'չկան'}")
-    if d["photos"]:
-        print("   առաջին նկար:", d["photos"][0])
+def est_gate(d):
+    """Թերի հայտարարությունը չենք հրապարակում։ Վերադարձնում է պատճառը կամ ''։"""
+    if not d["price"]:
+        return "առանց գնի"
+    if not d["phone"]:
+        return "առանց հեռախոսի"
+    if len(d["photos"]) < 3:
+        return "քիչ նկար"
+    if len(d["desc"]) < 60:
+        return "կարճ նկարագրություն"
+    if not (d["area"] or d["specs"].get("комнат")):
+        return "առանց մակերեսի և սենյակների"
+    return ""
 
-def list_items(sess, deadline, scout):
+def est_items(sess, deadline):
+    """Հավաքում ենք estate.am-ի ցանկերը (սկզբում ru, չստացվեց՝ en)։"""
     found = {}
-    pages = LIST_MAX_PAGES if LIST_PUBLISH else 1
-    for cat, kind in LIST_CATS:
-        for page in range(1, pages + 1):
+    for kind, path in EST_LISTS:
+        text, ads = "", []
+        for u in (EST_BASE + path, EST_BASE + path.replace("/ru/", "/en/", 1)):
             if time.time() > deadline:
-                print("list.am. ժամանակը վերջացավ")
+                print("estate.am. ժամանակը վերջացավ")
                 return found
-            url = list_page_url(cat, page)
-            print("list.am ստուգում.", url)
-            text, how = fetch_list(sess, url)
-            if not text:
-                print(f"[list {cat}] էջ {page}: չբացվեց (պատ կամ սխալ)")
+            print("estate.am ստուգում.", u)
+            text = est_fetch(sess, u)
+            ads = est_ads(text)
+            if text and ads:
                 break
-            ids = list_ids(text)
-            print(f"[list {cat}] էջ {page}: հղումներ {len(ids)}, "
-                  f"առաջինները {ids[:5]}, ձև {how}")
-            if scout and page == 1:
-                for iid in ids[:2]:
-                    if time.time() > deadline:
-                        break
-                    scout_item(sess, iid, kind)
+        if not ads:
+            print(f"[estate {kind}] ցանկը չբացվեց կամ հայտարարություն չկա")
+            continue
+        for page in range(1, EST_MAX_PAGES + 1):
+            if page > 1:
+                if time.time() > deadline:
+                    break
+                nu = est_next_url(text, page)
+                if not nu:
+                    break
+                text = est_fetch(sess, nu)
+                ads = est_ads(text)
+                if not ads:
+                    break
             n = 0
-            for iid in ids:
+            for iid, p in ads:
                 if iid not in found:
-                    found[iid] = {"id": iid, "path": f"/ru/item/{iid}",
-                                  "date": "", "kind": kind, "src": "list"}
+                    found[iid] = {"id": iid, "path": p, "date": "",
+                                  "kind": kind, "src": "estate"}
                     n += 1
-            if n == 0:
-                break
+            print(f"[estate {kind}] էջ {page}: հայտարարություն {len(ads)}, նոր {n}")
+            if page == 1 and EST_SCOUT and ads and time.time() < deadline:
+                est_scout(sess, ads[0][1], kind)
             time.sleep(1)
     return found
+
+def est_scout(sess, path, kind):
+    """Միայն լոգի համար. ցույց ենք տալիս, թե ինչ ենք կարդում մեկ հայտարարությունից։"""
+    url = EST_BASE + path
+    text = est_fetch(sess, url)
+    if not text:
+        print(" estate.am նմուշ. էջը չբացվեց")
+        return
+    d = est_parse(text, url, kind)
+    print(f" estate.am նմուշ: վերնագիր «{d['title'][:80]}», տեսակ {d['kind']}")
+    print(f"   գին «{d['price']}», մակերես «{d['area']}», սենյակ "
+          f"«{d['specs'].get('комнат', '')}», հարկ «{d['floor']}», "
+          f"հեռախոս «{d['phone'] or '—'}», նկար {len(d['photos'])}")
+    print(f"   նկարագրություն ({len(d['desc'])}): {d['desc'][:100]}")
+    print(f"   արդյունք՝ {est_gate(d) or 'հրապարակելի է'}")
+    if d["photos"]:
+        print("   առաջին նկար:", d["photos"][0])
 
 # ---------- Telegram ----------
 
@@ -724,10 +824,11 @@ def send(sess, d, caption):
     """Նկարները ներբեռնում ենք ինքներս ու ուղարկում ֆայլով. ուղիղ հղումով Telegram-ը
     դրանք չի քաշում։ Նկար չստացվեց՝ չենք հրապարակում, հայտարարությունը կվերադառնա հերթ։"""
     markup = {"inline_keyboard": [[{"text": "Связываться", "url": d["url"]}]]}
+    variants = est_variants if d.get("src") == "estate" else None
 
     blobs = []
     for u in d["photos"][:10]:
-        b = photo_bytes(sess, u, d["url"])
+        b = photo_bytes(sess, u, d["url"], variants)
         if b:
             blobs.append(b)
 
@@ -794,6 +895,11 @@ def norm_queue(st):
 
 # ---------- հրապարակում ----------
 
+def drop(st, e, why):
+    print(f" {why}՝", e["path"])
+    st["skipped"][e["path"]] = e.get("date") or today_str()
+    return "drop"
+
 def publish_one(sess, st, e, now):
     path = e["path"]
     src = e.get("src", "gortsarq")
@@ -801,33 +907,43 @@ def publish_one(sess, st, e, now):
         return "skip"
     d = None
     try:
-        if src == "list":
-            d = list_item_data(sess, e.get("id", ""), e.get("kind", "rent"))
+        if src == "estate":
+            d = est_item_data(sess, path, e.get("kind", "rent"))
         else:
             d = item_data(sess, path, e.get("kind", "rent"))
     except Exception as ex:
         print("վերլուծության սխալ:", ex)
     if not d:
-        print(" էջը չբացվեց՝", path)
-        st["skipped"][path] = e.get("date") or today_str()
-        return "drop"
+        return drop(st, e, "էջը չբացվեց")
+
+    if src == "estate":
+        why = est_gate(d)
+        if why:
+            return drop(st, e, why)
+        # նույն հեռախոսը շատ հայտարարության մեջ՝ հավանաբար գործակալ է
+        ph = re.sub(r"\D", "", d["phone"])
+        phones = st.setdefault("phones", {})
+        ids = phones.setdefault(ph, [])
+        if e.get("id", "") not in ids:
+            ids.append(e.get("id", ""))
+        if len(phones) > 5000:
+            for k in list(phones)[:2000]:
+                phones.pop(k, None)
+        if len(ids) > EST_MAX_PER_PHONE:
+            d["agency"] = True
+            d["who"] = f"հեռախոսը {len(ids)} հայտարարության մեջ"
+
     if OWNERS_ONLY and d.get("agency"):
-        print(" գործակալություն՝", path, "|", d.get("who"))
-        st["skipped"][path] = e.get("date") or today_str()
-        return "drop"
+        return drop(st, e, "գործակալություն (" + (d.get("who") or "") + ")")
     if not d["photos"]:
-        print(" առանց նկարի՝", path)
-        st["skipped"][path] = e.get("date") or today_str()
-        return "drop"
+        return drop(st, e, "առանց նկարի")
     cap = make_caption(sess, d)
     if not cap:
-        print(" առանց վերնագրի՝", path)
-        st["skipped"][path] = e.get("date") or today_str()
-        return "drop"
+        return drop(st, e, "առանց վերնագրի")
     if send(sess, d, cap):
         st["last_publish"] = now
         st["published"][path] = e.get("date") or today_str()
-        led_add(SITE, ("L" if src == "list" else "") + e.get("id", ""), now)
+        led_add(SITE, ("E" if src == "estate" else "") + e.get("id", ""), now)
         print("հրապարակվեց:", path, "| նկար", len(d["photos"]))
         return "ok"
     return "fail"
@@ -894,7 +1010,8 @@ def pick_new(st, items, qpaths, stats):
     out = []
     for iid, it in items.items():
         if not it["date"]:
-            it["date"] = today_str()
+            # estate.am-ը ամսաթիվ չունի. կայուն նշան, որ կրկնություն չլինի
+            it["date"] = today_str() if it.get("src", "gortsarq") == "gortsarq" else "-"
         path = it["path"]
         if st["published"].get(path) == it["date"]:
             stats["published"] += 1
@@ -940,14 +1057,6 @@ def main():
         st["reset_nedv"] = 2
         print("մաքրում. հին հերթը դատարկվեց")
 
-    # մեկ անգամ մաքրում ենք «դեն նետվածների» ցուցակը (հրապարակվածները մնում են)
-    if st.get("reset_skip") != 1:
-        n_old = len(st["skipped"])
-        st["skipped"] = {}
-        st["failed"] = {}
-        st["reset_skip"] = 1
-        print("մաքրում. դեն նետվածների ցուցակը դատարկվեց, էր՝", n_old)
-
     print(f"վիճակ. հերթում {len(st['queue'])}, հրապարակված "
           f"{len(st['published'])}, դեն նետված {len(st['skipped'])}")
 
@@ -969,27 +1078,27 @@ def main():
     items = get_items(sess, deadline, seed)
     print("gortsarq.am. ընդհանուր գտնված:", len(items))
 
-    # list.am (ստուգում կամ հավաքում)
-    litems = {}
-    if LIST_SCOUT or LIST_PUBLISH:
+    # estate.am
+    eitems = {}
+    if EST_PUBLISH:
         try:
-            litems = list_items(sess, deadline, LIST_SCOUT)
+            eitems = est_items(sess, deadline)
         except Exception as ex:
-            print("list.am սխալ:", type(ex).__name__, ex)
-        print("list.am. գտնված հայտարարություններ:", len(litems),
-              "| հերթ մտնելու ռեժիմ:", "այո" if LIST_PUBLISH else "ոչ (միայն ստուգում)")
+            print("estate.am սխալ:", type(ex).__name__, ex)
+        print("estate.am. ընդհանուր գտնված:", len(eitems))
 
     qpaths = {e["path"] for e in st["queue"]}
     stats = {"published": 0, "skipped": 0, "queue": 0}
     fresh_g = pick_new(st, items, qpaths, stats)
-    fresh_l = pick_new(st, litems, qpaths, stats) if LIST_PUBLISH else []
+    fresh_e = pick_new(st, eitems, qpaths, stats)
     print(f"բաց թողնված. արդեն հրապարակված {stats['published']}, "
           f"դեն նետված {stats['skipped']}, արդեն հերթում {stats['queue']}")
 
-    fresh = interleave(fresh_g, fresh_l)
+    fresh = interleave(fresh_g, fresh_e)
     if fresh:
         st["queue"].extend(fresh)
-        print("հերթ մտավ:", len(fresh), f"(gortsarq {len(fresh_g)}, list {len(fresh_l)})")
+        print("հերթ մտավ:", len(fresh),
+              f"(gortsarq {len(fresh_g)}, estate {len(fresh_e)})")
     st["seeded"] = True
 
     while len(st["queue"]) > QUEUE_MAX:
