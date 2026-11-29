@@ -9,6 +9,11 @@ arenda.py — Անշարժ գույք (gortsarq.am + estate.am → Telegram).
  3. Հավաքում՝ estate.am-ի ցանկերը (բնակարաններ և տներ, վարձույթ և վաճառք)։
  4. Երկու աղբյուրի հայտարարությունները հերթում հերթագայվում են։
 
+Հրապարակման ժամերը՝ 08:00-ից մինչև 00:15 (Հայաստանի ժամանակով). գիշերը միայն
+հավաքում ենք, ոչինչ չենք հրապարակում։
+«Связываться» կոճակը կցվում է միայն այն դեպքում, երբ հայտարարության մեջ
+հեռախոսը չի երևում (gortsarq.am)։ Եթե հեռախոսը կա, կոճակ չկա։
+
 Սեփականատեր / գործակալ.
  - gortsarq.am. գործակալության հայտարարությունը դեն է նետվում, եթե էջում
    «Тип собственности» դաշտը նշում է գործակալություն։
@@ -48,6 +53,8 @@ SITE = "arenda"
 STATE = "state-arenda.json"
 
 INTERVAL = 45 * 60        # մեկ գրառում 45 րոպեն մեկ
+WIN_START = 8 * 60        # հրապարակում ենք 08:00-ից (Հայաստանի ժամանակով, UTC+4)
+WIN_END = 15              # ... մինչև 00:15
 QUEUE_MAX = 2000
 FRESH_DAYS = 3650         # ամբողջ բաժինը, որ հերթը դատարկ չմնա
 MAX_PAGES = 20
@@ -60,7 +67,7 @@ OWNERS_ONLY = True        # գործակալություն՝ դեն (տես վե
 
 # ---- estate.am ----
 EST_PUBLISH = True        # False՝ estate.am-ի հայտարարությունները հերթ չեն մտնում
-EST_SCOUT = True          # True՝ լոգում տպում ենք մեկ նմուշ ամեն ցանկից
+EST_SCOUT = False         # True՝ լոգում տպում ենք մեկ նմուշ ամեն ցանկից
 EST_BASE = "https://www.estate.am"
 EST_LISTS = [("rent", "/ru/listing/link?contract=rent&type=1"),
              ("sale", "/ru/listing/link?contract=sale&type=1"),
@@ -150,6 +157,12 @@ def last_days(n):
     for k in range(n + 1):
         out.add(time.strftime("%d.%m.%Y", time.gmtime(base - k * 24 * 3600)))
     return out
+
+def in_window(ts):
+    """Հրապարակման ժամն է՞ (08:00-ից մինչև 00:15, Հայաստանի ժամանակով)։"""
+    t = time.gmtime(ts + 4 * 3600)
+    m = t.tm_hour * 60 + t.tm_min
+    return m >= WIN_START or m <= WIN_END
 
 def scrub(text):
     return " ".join(MASK_RE.sub(" ", text or "").split())
@@ -263,16 +276,6 @@ def thumb_urls(u):
         tail = u.split("/images/detailed/", 1)[1]
         for size in ("1024/1024", "800/800", "480/480"):
             out.append(f"{BASE}/images/thumbnails/{size}/detailed/{tail}")
-    return out
-
-def est_variants(u):
-    """estate.am նկարի տարբերակները՝ սկզբում ավելի մեծերը, վերջում՝ ինչպես կա։"""
-    out = []
-    for size in ("1024h768", "800h600"):
-        v = re.sub(r"_d(\d+)w\d+h\d+", lambda m: f"_d{m.group(1)}w{size}", u)
-        if v != u and v not in out:
-            out.append(v)
-    out.append(u)
     return out
 
 def relay_urls(u):
@@ -688,9 +691,13 @@ def est_parse(text, url, kind):
     else:
         otype = ""
 
+    # վերնագիր՝ «Квартира, 3 комнатная, Эребуни, Ереван» կամ «Дом, Бжни, Котайк»
     parts = [p.strip() for p in title_c.split(",") if p.strip()]
-    place = ", ".join(parts[2:]) if len(parts) >= 3 else ""
-    district = parts[2] if len(parts) >= 4 else ""
+    loc = parts[1:]
+    if loc and EST_ROOMS_RE.search(loc[0]):
+        loc = loc[1:]
+    place = ", ".join(loc)
+    district = loc[0] if len(loc) >= 2 else ""
 
     desc_c = scrub(desc)
     zalog = kom = ""
@@ -810,32 +817,31 @@ def est_scout(sess, path, kind):
 
 def send_photo_bytes(sess, blob, caption, markup):
     """Մեկ նկար ուղարկում ենք ֆայլով։ Չանցավ՝ նույնը ֆայլի տեսքով, որ գրառումը չկորչի։"""
+    data = {"chat_id": CHAT_ID, "caption": caption, "parse_mode": "HTML"}
+    if markup:
+        data["reply_markup"] = json.dumps(markup)
     r = sess.post(f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
-                  data={"chat_id": CHAT_ID, "caption": caption,
-                        "parse_mode": "HTML",
-                        "reply_markup": json.dumps(markup)},
-                  files={"photo": ("p.jpg", blob)}, timeout=90)
+                  data=data, files={"photo": ("p.jpg", blob)}, timeout=90)
     print(" ուղարկում:", r.status_code, r.text[:200])
     if r.ok:
         return True
     r = sess.post(f"https://api.telegram.org/bot{TOKEN}/sendDocument",
-                  data={"chat_id": CHAT_ID, "caption": caption,
-                        "parse_mode": "HTML",
-                        "reply_markup": json.dumps(markup)},
-                  files={"document": ("p.jpg", blob)}, timeout=120)
+                  data=data, files={"document": ("p.jpg", blob)}, timeout=120)
     print(" ֆայլով:", r.status_code, r.text[:200])
     return bool(r.ok)
 
 def send(sess, d, caption):
     """Նկարները ներբեռնում ենք ինքներս ու ուղարկում ֆայլով. ուղիղ հղումով Telegram-ը
     դրանք չի քաշում։ Նկար չստացվեց՝ չենք հրապարակում, հայտարարությունը կվերադառնա հերթ։"""
-    markup = {"inline_keyboard": [[{"text": "Связываться",
-                                    "url": ascii_url(d["url"])}]]}
-    variants = est_variants if d.get("src") == "estate" else None
+    # կոճակը՝ միայն եթե հեռախոսը չի երևում
+    markup = None
+    if not d.get("phone"):
+        markup = {"inline_keyboard": [[{"text": "Связываться",
+                                        "url": ascii_url(d["url"])}]]}
 
     blobs = []
     for u in d["photos"][:10]:
-        b = photo_bytes(sess, u, d["url"], variants)
+        b = photo_bytes(sess, u, d["url"])
         if b:
             blobs.append(b)
 
@@ -855,6 +861,8 @@ def send(sess, d, caption):
                       files=files, timeout=120)
         print(" ալբոմ:", r.status_code, r.text[:160])
         if r.ok:
+            if not markup:
+                return True
             mid = None
             try:
                 res = r.json().get("result") or []
@@ -956,6 +964,9 @@ def publish_one(sess, st, e, now):
     return "fail"
 
 def publish_phase(sess, st, now, limit=1):
+    if not in_window(now):
+        print("հրապարակման ժամը չէ (08:00–00:15), միայն հավաքում ենք")
+        return 0
     done, tried = 0, 0
     while st["queue"] and done < limit and tried < 5:
         if now - st["last_publish"] < INTERVAL:
