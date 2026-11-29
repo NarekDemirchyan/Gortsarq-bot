@@ -28,6 +28,7 @@ import json
 import time
 import random
 from html import unescape
+from urllib.parse import quote
 
 import requests
 
@@ -168,6 +169,11 @@ def low1(s):
 def list_url(cat, page):
     return f"{BASE}/ru/{cat}/" if page == 1 else f"{BASE}/ru/{cat}/?page={page}"
 
+def ascii_url(u):
+    """Կիրիլիցայով հղումը՝ ASCII տեսքով. HTTP վերնագրերում (Referer) ու
+    Telegram-ի կոճակում կիրիլիցա չի կարելի (UnicodeEncodeError)։"""
+    return quote(u or "", safe=":/?&=%#~@!$'()*+,;-._")
+
 def ru_val(sess, s):
     """Հայերեն արժեքը թարգմանում ենք, որ ռուսերեն գրառման մեջ հայերեն չմնա։"""
     if s and ARM_RE.search(s):
@@ -285,7 +291,7 @@ def bytes_from(sess, url, ref):
     """Նկարի բայթերը՝ ուղիղ Referer-ով, հետո proxy-ներով, հետո փոխանցիչով։
     404-ի դեպքում նկարը պարզապես չկա, proxy-ներով չենք փորձում (ժամանակ է կորչում)։"""
     h = dict(HDRS)
-    h["Referer"] = ref or BASE + "/"
+    h["Referer"] = ascii_url(ref) if ref else BASE + "/"
     h["Accept"] = "image/avif,image/webp,image/jpeg,image/*,*/*;q=0.8"
 
     try:
@@ -707,7 +713,7 @@ def est_parse(text, url, kind):
             "agency": False, "phone": phone, "src": "estate"}
 
 def est_item_data(sess, path, kind):
-    url = path if path.startswith("http") else EST_BASE + path
+    url = ascii_url(path if path.startswith("http") else EST_BASE + path)
     text = est_fetch(sess, url)
     if not text:
         return None
@@ -785,7 +791,7 @@ def est_items(sess, deadline):
 
 def est_scout(sess, path, kind):
     """Միայն լոգի համար. ցույց ենք տալիս, թե ինչ ենք կարդում մեկ հայտարարությունից։"""
-    url = EST_BASE + path
+    url = ascii_url(EST_BASE + path)
     text = est_fetch(sess, url)
     if not text:
         print(" estate.am նմուշ. էջը չբացվեց")
@@ -823,7 +829,8 @@ def send_photo_bytes(sess, blob, caption, markup):
 def send(sess, d, caption):
     """Նկարները ներբեռնում ենք ինքներս ու ուղարկում ֆայլով. ուղիղ հղումով Telegram-ը
     դրանք չի քաշում։ Նկար չստացվեց՝ չենք հրապարակում, հայտարարությունը կվերադառնա հերթ։"""
-    markup = {"inline_keyboard": [[{"text": "Связываться", "url": d["url"]}]]}
+    markup = {"inline_keyboard": [[{"text": "Связываться",
+                                    "url": ascii_url(d["url"])}]]}
     variants = est_variants if d.get("src") == "estate" else None
 
     blobs = []
