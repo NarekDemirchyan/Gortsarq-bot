@@ -1,19 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-arenda.py — Անշարժ գույք (gortsarq.am → Telegram).
-Վարձույթ + Վաճառք նույն խմբում, մեկ հերթով։
+arenda.py — Անշարժ գույք (gortsarq.am + list.am → Telegram).
+Վարձույթ + Վաճառք նույն խմբում, մեկ հերթով։ Միայն սեփականատերերի հայտարարություններ։
 
 Մեկ գործարկում.
  1. Հերթից մեկ գրառում։ Հրապարակում ենք 45 րոպեն մեկ։
  2. Հավաքում՝ gortsarq.am-ի ամբողջ բաժինը (թարմության պատուհանը՝ 3650 օր),
     որ հերթը երբեք դատարկ չմնա։
+ 3. list.am. LIST_SCOUT = True՝ միայն ստուգում ենք ու լոգում տպում, թե ինչ կա
+    (պատ կա՞, հայտարարություններ գտնվո՞ւմ են)։ Հերթ ոչինչ չի մտնում։
+    LIST_PUBLISH = True՝ list.am-ի հայտարարությունները նույնպես մտնում են հերթ։
 
+Գործակալության հայտարարությունը (OWNERS_ONLY = True) դեն է նետվում ու հիշվում։
 Չհրապարակվող հայտարարությունը (առանց նկարի կամ առանց վերնագրի) միանգամից դեն է
 նետվում ու հիշվում, որ նորից հերթ չմտնի. բոտը շարունակում է հաջորդով ու չի կանգնում։
 
-Քարտի դաշտերը գալիս են էջի բնութագրերից։ Հեռախոսը գործարքի էջում փակ է,
-դրա համար միշտ կցվում է «Связываться» կոճակը։
-
+Հեռախոսը գործարքի էջում փակ է, դրա համար միշտ կցվում է «Связываться» կոճակը։
 Նկարները ներբեռնում ենք ինքներս ու ուղարկում ֆայլով. ուղիղ հղումով Telegram-ը
 դրանք չի քաշում։ Նկար չստացվեց՝ գրառումը չի հրապարակվում ու դեն է նետվում։
 """
@@ -22,6 +24,7 @@ import re
 import json
 import time
 import random
+from html import unescape
 
 import requests
 
@@ -49,6 +52,16 @@ MAX_SECONDS = 15 * 60
 RESET_ONCE = True         # հին (list.am-ի) հերթը մեկ անգամ մաքրվում է
 TEST = False
 
+OWNERS_ONLY = True        # միայն սեփականատերեր, գործակալություն՝ դեն
+
+# ---- list.am ----
+LIST_SCOUT = True         # միայն ստուգում ու լոգ (ոչինչ չի հրապարակվում)
+LIST_PUBLISH = False      # True՝ list.am-ի հայտարարությունները մտնում են հերթ
+LIST_BASE = "https://www.list.am"
+# բաժնի համարները գրված են հիշողությամբ, լոգը ցույց կտա՝ ճի՞շտ են թե ոչ
+LIST_CATS = [("56", "rent"), ("60", "sale")]
+LIST_MAX_PAGES = 2
+
 BASE = "https://gortsarq.am"
 
 # բաժին → տեսակ (rent / sale)
@@ -73,6 +86,10 @@ LABELS = {"Количество комнат": "комнат", "Площадь �
           "Тип коммерческой недвижимости": "коммерция",
           "Тип земельного участка": "земля"}
 
+# «Тип собственности»-ի արժեքները, որոնք նշանակում են գործակալություն
+AGENCY_PREFIXES = ("аген", "компан", "организ", "застройщ", "риел", "риэл",
+                   "посред")
+
 HDRS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
@@ -83,16 +100,27 @@ BLOCKED = ("just a moment", "performing security verification",
            "checking your browser", "enable javascript", "captcha",
            "are you a human")
 
+# list.am-ի համար՝ միայն ուժեղ նշանները համարում ենք պատ
+LIST_STRONG = ("just a moment", "performing security verification",
+               "checking your browser", "are you a human")
+LIST_WEAK = ("captcha", "enable javascript")
+AGENCY_WORDS = ("агентств", "agency", "գործակալ", "риелтор", "realtor")
+BAD_IMG = ("logo", "icon", "sprite", "avatar", "favicon", "banner", "flag",
+           "appstore", "googleplay", "/static/")
+
 ITEM_RE = re.compile(r"https://gortsarq\.am/ru/(\d+)p-[^)\]\s\"'>]+")
 PHOTO_RE = re.compile(r"https://gortsarq\.am/images/detailed/\d+/[^)\]\s\"'>]+")
 DATE_RE = re.compile(r"\d{2}\.\d{2}\.\d{4}")
 PRICE_RE = re.compile(r"([\d][\d ,.]*)\s*(֏|\$|€)")
+PRICE_RE2 = re.compile(r"(֏|\$|€)\s*([\d][\d ,.]*)")
 AREA_RE = re.compile(r"(\d{2,4}(?:[.,]\d+)?)\s*"
                      r"(?:քմ|ք\.մ|ք\. մ|кв\.?\s*մ|кв\.?\s*м\.?|м²|m2)", re.I)
 FLOOR_RE = re.compile(r"(\d{1,3})\s*/\s*(\d{1,3})\s*(?:հարկ|этаж)", re.I)
+ROOMS_RE = re.compile(r"(\d)\s*-?\s*(?:комн|room|սենյակ|սենյ)", re.I)
 ZALOG_RE = re.compile(r"(?:залог|предоплат\w*)[^\n.;]{0,45}", re.I)
 KOM_RE = re.compile(r"коммунал\w*[^\n.;]{0,45}", re.I)
 MASK_RE = re.compile(r"\(?\s*0?\s*x{2,}[\s\-x]*x{2,}\s*\)?", re.I)
+IMG_RE = re.compile(r"https?://[^\"'\s<>()\\]+?\.(?:jpe?g|webp|png)", re.I)
 
 # ---------- ընդհանուր ----------
 
@@ -136,19 +164,19 @@ def fetch(sess, url):
     except Exception as e:
         print(f" ուղիղ սխալ {type(e).__name__}")
 
-    try:
-        h = dict(HDRS)
-        h["x-engine"] = "browser"
-        key = os.environ.get("JINA_KEY", "")
-        if key:
+    key = os.environ.get("JINA_KEY", "")
+    if key:
+        try:
+            h = dict(HDRS)
+            h["x-engine"] = "browser"
             h["Authorization"] = "Bearer " + key
-        r = sess.get("https://r.jina.ai/" + url, headers=h, timeout=40)
-        if r.status_code == 200 and good(r.text):
-            print(" jina")
-            return r.text
-        print(f" jina {r.status_code}")
-    except Exception as e:
-        print(f" jina սխալ {type(e).__name__}")
+            r = sess.get("https://r.jina.ai/" + url, headers=h, timeout=40)
+            if r.status_code == 200 and good(r.text):
+                print(" jina")
+                return r.text
+            print(f" jina {r.status_code}")
+        except Exception as e:
+            print(f" jina սխալ {type(e).__name__}")
 
     for p in ("https://api.allorigins.win/raw", "https://api.codetabs.com/v1/proxy"):
         try:
@@ -227,7 +255,7 @@ def photo_bytes(sess, url, ref, variants=None):
     print(" նկարը չներբեռնվեց:", url)
     return None
 
-# ---------- էջի ընթերցում ----------
+# ---------- gortsarq.am. էջի ընթերցում ----------
 
 def fix_place(p):
     parts = []
@@ -357,14 +385,17 @@ def item_data(sess, path, kind):
         if m:
             kom = scrub(m.group(0))[:45]
 
+    who = (v.get("кто") or "").strip().lower()
+    agency = who.startswith(AGENCY_PREFIXES)
+
     d = {"title": "", "price": price, "desc": desc, "place": place,
          "district": district, "area": area, "area_land": area_land,
          "floor": floor, "state": state, "zalog": zalog, "kom": kom,
          "specs": v, "otype": otype, "photos": photos[:10],
-         "url": BASE + path, "kind": kind}
+         "url": BASE + path, "kind": kind, "who": who, "agency": agency}
 
     print(f" {path}: նկար {len(photos)}, տիպ {otype or '—'}, գին «{price}», "
-          f"նկարագրություն {len(desc)}, տեսակ {kind}")
+          f"նկարագրություն {len(desc)}, տեսակ {kind}, սեփականություն «{who or '—'}»")
     return d
 
 def headline(d):
@@ -436,6 +467,238 @@ def make_caption(sess, d):
     if d["desc"]:
         cap += "\n\n" + esc(d["desc"][:600])
     return cap[:1024]
+
+# ---------- list.am ----------
+
+def meta(page, prop):
+    """<meta property="og:..." content="..."> արժեքը։"""
+    for m in re.finditer(r"<meta\b[^>]*>", page or "", re.I):
+        tag = m.group(0)
+        if re.search(r"(?:property|name)\s*=\s*[\"']%s[\"']" % re.escape(prop),
+                     tag, re.I):
+            c = (re.search(r"content\s*=\s*\"([^\"]*)\"", tag, re.I)
+                 or re.search(r"content\s*=\s*'([^']*)'", tag, re.I))
+            if c:
+                return " ".join(unescape(c.group(1)).split())
+    return ""
+
+def html_text(page):
+    """Էջի տեսանելի տեքստը՝ առանց script/style-ի։"""
+    t = re.sub(r"(?is)<(script|style|noscript)\b.*?</\1>", " ", page or "")
+    t = re.sub(r"(?s)<[^>]+>", " ", t)
+    return " ".join(unescape(t).split())
+
+def find_price(text):
+    num, cur = "", ""
+    m = PRICE_RE.search(text)
+    if m:
+        num, cur = m.group(1), m.group(2)
+    else:
+        m = PRICE_RE2.search(text)
+        if m:
+            cur, num = m.group(1), m.group(2)
+    num = " ".join(re.sub(r"[.,]00$", "", num.strip(" ,.")).split())
+    if num and re.search(r"[1-9]", num):
+        return num + " " + cur
+    return ""
+
+def list_ids(text):
+    out, seen = [], set()
+    for m in re.finditer(r"/item/(\d{5,})", text or ""):
+        iid = m.group(1)
+        if iid not in seen:
+            seen.add(iid)
+            out.append(iid)
+    return out
+
+def list_page_url(cat, page):
+    if page == 1:
+        return f"{LIST_BASE}/ru/category/{cat}"
+    return f"{LIST_BASE}/ru/category/{cat}/{page}"
+
+def fetch_list(sess, url):
+    """list.am-ի էջը՝ (տեքստ, ձև)։ Պատ կամ սխալ լինի՝ տեքստը դատարկ է։"""
+    try:
+        r = sess.get(url, headers=HDRS, timeout=25)
+        low = (r.text or "").lower()
+        strong = [b for b in LIST_STRONG if b in low]
+        weak = [b for b in LIST_WEAK if b in low]
+        print(f" list.am ուղիղ {r.status_code}, {len(r.text)} նշան, "
+              f"server={r.headers.get('server')}, "
+              f"cf-ray={'այո' if r.headers.get('cf-ray') else 'ոչ'}, "
+              f"պատի նշաններ={strong}, թույլ նշաններ={weak}")
+        if r.status_code == 200 and len(r.text) > 1500 and not strong:
+            return r.text, "direct"
+    except Exception as e:
+        print(f" list.am ուղիղ սխալ {type(e).__name__}")
+
+    key = os.environ.get("JINA_KEY", "")
+    if key:
+        try:
+            h = dict(HDRS)
+            h["x-engine"] = "browser"
+            h["Authorization"] = "Bearer " + key
+            r = sess.get("https://r.jina.ai/" + url, headers=h, timeout=60)
+            low = (r.text or "").lower()
+            print(f" list.am jina {r.status_code}, {len(r.text)} նշան")
+            if (r.status_code == 200 and len(r.text) > 1500
+                    and not any(b in low for b in LIST_STRONG)):
+                return r.text, "jina"
+        except Exception as e:
+            print(f" list.am jina սխալ {type(e).__name__}")
+
+    for p in ("https://api.allorigins.win/raw", "https://api.codetabs.com/v1/proxy"):
+        try:
+            r = sess.get(p, params={"url": url}, headers=HDRS, timeout=40)
+            low = (r.text or "").lower()
+            print(f" list.am proxy {r.status_code}, {len(r.text)} նշան")
+            if (r.status_code == 200 and len(r.text) > 1500
+                    and not any(b in low for b in LIST_STRONG)):
+                return r.text, "proxy"
+        except Exception as e:
+            print(f" list.am proxy սխալ {type(e).__name__}")
+    return "", ""
+
+def list_parse(text, url, kind, how):
+    """list.am-ի հայտարարության էջից հավաքում ենք դաշտերը (og-թեգերով)։"""
+    title = meta(text, "og:title")
+    if not title:
+        m = re.search(r"^Title:\s*(.+)$", text, re.M)
+        if m:
+            title = m.group(1).strip()
+    if not title:
+        m = re.search(r"(?is)<title[^>]*>(.*?)</title>", text)
+        if m:
+            title = " ".join(unescape(m.group(1)).split())
+    desc = meta(text, "og:description") or meta(text, "description")
+
+    if how == "jina":
+        vis = " ".join(text.split())
+    else:
+        vis = html_text(text)
+
+    photos = []
+    ogi = meta(text, "og:image")
+    if ogi and not any(b in ogi.lower() for b in BAD_IMG):
+        photos.append(ogi)
+    for m in IMG_RE.finditer(text):
+        u = m.group(0)
+        low = u.lower()
+        if "list.am" not in low:
+            continue
+        if any(b in low for b in BAD_IMG):
+            continue
+        if u not in photos:
+            photos.append(u)
+
+    title_c = scrub(title)
+    desc_c = scrub(desc)
+    head = title_c + " " + desc_c + " " + vis[:3000]
+
+    price = find_price(title_c + " " + vis[:3000])
+    if not price and re.search(r"Договорная|Պայմանագրային", vis[:3000]):
+        price = "Договорная"
+
+    area = ""
+    m = AREA_RE.search(head)
+    if m:
+        area = m.group(1).replace(",", ".") + " м²"
+
+    floor = ""
+    m = FLOOR_RE.search(head)
+    if m:
+        floor = m.group(1) + "/" + m.group(2)
+
+    rooms = ""
+    m = ROOMS_RE.search(title_c + " " + desc_c)
+    if m:
+        rooms = m.group(1)
+
+    low_t = title_c.lower()
+    if re.search(r"квартир|apartment|բնակարան", low_t):
+        otype = "Квартира"
+    elif re.search(r"\bдом\b|house|տուն|առանձնատուն|коттедж", low_t):
+        otype = "Дом"
+    else:
+        otype = ""
+
+    ag = [w for w in AGENCY_WORDS if w in vis.lower()]
+
+    v = {}
+    if rooms:
+        v["комнат"] = rooms
+
+    return {"title": title_c, "price": price, "desc": desc_c, "place": "",
+            "district": "", "area": area, "area_land": "", "floor": floor,
+            "state": "", "zalog": "", "kom": "", "specs": v, "otype": otype,
+            "photos": photos[:10], "url": url, "kind": kind,
+            "who": ", ".join(ag), "agency": bool(ag), "how": how}
+
+def list_item_data(sess, iid, kind):
+    url = f"{LIST_BASE}/ru/item/{iid}"
+    text, how = fetch_list(sess, url)
+    if not text:
+        return None
+    d = list_parse(text, url, kind, how)
+    if d["desc"] and not has_cyr(d["desc"]):
+        try:
+            d["desc"] = scrub(translate(sess, d["desc"]))
+        except Exception:
+            pass
+    print(f" list {iid}: նկար {len(d['photos'])}, տիպ {d['otype'] or '—'}, "
+          f"գին «{d['price']}», նկարագրություն {len(d['desc'])}, "
+          f"գործակալության նշաններ «{d['who'] or '—'}»")
+    return d
+
+def scout_item(sess, iid, kind):
+    """Միայն լոգի համար. ցույց ենք տալիս, թե ինչ ենք կարդում հայտարարությունից։"""
+    url = f"{LIST_BASE}/ru/item/{iid}"
+    text, how = fetch_list(sess, url)
+    if not text:
+        print(f" list.am նմուշ {iid}: էջը չբացվեց")
+        return
+    d = list_parse(text, url, kind, how)
+    print(f" list.am նմուշ {iid}: ձև {how}, վերնագիր «{d['title'][:90]}»")
+    print(f"   գին «{d['price']}», մակերես «{d['area']}», "
+          f"սենյակ «{d['specs'].get('комнат', '')}», տիպ «{d['otype'] or '—'}», "
+          f"նկար {len(d['photos'])}")
+    print(f"   նկարագրություն: {d['desc'][:120]}")
+    print(f"   գործակալության նշաններ: {d['who'] or 'չկան'}")
+    if d["photos"]:
+        print("   առաջին նկար:", d["photos"][0])
+
+def list_items(sess, deadline, scout):
+    found = {}
+    pages = LIST_MAX_PAGES if LIST_PUBLISH else 1
+    for cat, kind in LIST_CATS:
+        for page in range(1, pages + 1):
+            if time.time() > deadline:
+                print("list.am. ժամանակը վերջացավ")
+                return found
+            url = list_page_url(cat, page)
+            print("list.am ստուգում.", url)
+            text, how = fetch_list(sess, url)
+            if not text:
+                print(f"[list {cat}] էջ {page}: չբացվեց (պատ կամ սխալ)")
+                break
+            ids = list_ids(text)
+            print(f"[list {cat}] էջ {page}: հղումներ {len(ids)}, "
+                  f"առաջինները {ids[:5]}, ձև {how}")
+            if scout and page == 1:
+                for iid in ids[:2]:
+                    if time.time() > deadline:
+                        break
+                    scout_item(sess, iid, kind)
+            n = 0
+            for iid in ids:
+                if iid not in found:
+                    found[iid] = {"id": iid, "path": f"/ru/item/{iid}",
+                                  "date": "", "kind": kind, "src": "list"}
+                    n += 1
+            if n == 0:
+                break
+            time.sleep(1)
+    return found
 
 # ---------- Telegram ----------
 
@@ -533,15 +796,23 @@ def norm_queue(st):
 
 def publish_one(sess, st, e, now):
     path = e["path"]
+    src = e.get("src", "gortsarq")
     if st["published"].get(path) == e.get("date"):
         return "skip"
     d = None
     try:
-        d = item_data(sess, path, e.get("kind", "rent"))
+        if src == "list":
+            d = list_item_data(sess, e.get("id", ""), e.get("kind", "rent"))
+        else:
+            d = item_data(sess, path, e.get("kind", "rent"))
     except Exception as ex:
         print("վերլուծության սխալ:", ex)
     if not d:
         print(" էջը չբացվեց՝", path)
+        st["skipped"][path] = e.get("date") or today_str()
+        return "drop"
+    if OWNERS_ONLY and d.get("agency"):
+        print(" գործակալություն՝", path, "|", d.get("who"))
         st["skipped"][path] = e.get("date") or today_str()
         return "drop"
     if not d["photos"]:
@@ -556,7 +827,7 @@ def publish_one(sess, st, e, now):
     if send(sess, d, cap):
         st["last_publish"] = now
         st["published"][path] = e.get("date") or today_str()
-        led_add(SITE, e.get("id", ""), now)
+        led_add(SITE, ("L" if src == "list" else "") + e.get("id", ""), now)
         print("հրապարակվեց:", path, "| նկար", len(d["photos"]))
         return "ok"
     return "fail"
@@ -606,7 +877,8 @@ def get_items(sess, deadline, seed):
                     fresh += 1
                 if iid not in found:
                     found[iid] = {"id": iid, "path": path,
-                                  "date": date, "kind": kind}
+                                  "date": date, "kind": kind,
+                                  "src": "gortsarq"}
                     n += 1
             per_cat += n
             print(f"[{cat}] էջ {page}: նոր {n}, թարմ {fresh}")
@@ -616,6 +888,34 @@ def get_items(sess, deadline, seed):
                 break
             time.sleep(1)
     return found
+
+def pick_new(st, items, qpaths, stats):
+    """Թողնում ենք միայն նորերը. հրապարակվածը, դեն նետվածն ու հերթում եղածը՝ դուրս։"""
+    out = []
+    for iid, it in items.items():
+        if not it["date"]:
+            it["date"] = today_str()
+        path = it["path"]
+        if st["published"].get(path) == it["date"]:
+            stats["published"] += 1
+            continue
+        if st["skipped"].get(path) == it["date"]:
+            stats["skipped"] += 1
+            continue
+        if path in qpaths:
+            stats["queue"] += 1
+            continue
+        out.append(it)
+    return out
+
+def interleave(a, b):
+    out = []
+    for i in range(max(len(a), len(b))):
+        if i < len(a):
+            out.append(a[i])
+        if i < len(b):
+            out.append(b[i])
+    return out
 
 # ---------- գլխավոր ----------
 
@@ -640,6 +940,17 @@ def main():
         st["reset_nedv"] = 2
         print("մաքրում. հին հերթը դատարկվեց")
 
+    # մեկ անգամ մաքրում ենք «դեն նետվածների» ցուցակը (հրապարակվածները մնում են)
+    if st.get("reset_skip") != 1:
+        n_old = len(st["skipped"])
+        st["skipped"] = {}
+        st["failed"] = {}
+        st["reset_skip"] = 1
+        print("մաքրում. դեն նետվածների ցուցակը դատարկվեց, էր՝", n_old)
+
+    print(f"վիճակ. հերթում {len(st['queue'])}, հրապարակված "
+          f"{len(st['published'])}, դեն նետված {len(st['skipped'])}")
+
     done = publish_phase(sess, st, now, 1)
     save(st)
 
@@ -654,26 +965,31 @@ def main():
     if seed:
         print("առաջին լցնել. վերցնում ենք ամբողջ բաժինը")
 
-    # ամբողջ բաժինը (3650 օր)
+    # gortsarq.am (ամբողջ բաժինը, 3650 օր)
     items = get_items(sess, deadline, seed)
-    print("ընդհանուր գտնված:", len(items))
+    print("gortsarq.am. ընդհանուր գտնված:", len(items))
+
+    # list.am (ստուգում կամ հավաքում)
+    litems = {}
+    if LIST_SCOUT or LIST_PUBLISH:
+        try:
+            litems = list_items(sess, deadline, LIST_SCOUT)
+        except Exception as ex:
+            print("list.am սխալ:", type(ex).__name__, ex)
+        print("list.am. գտնված հայտարարություններ:", len(litems),
+              "| հերթ մտնելու ռեժիմ:", "այո" if LIST_PUBLISH else "ոչ (միայն ստուգում)")
 
     qpaths = {e["path"] for e in st["queue"]}
-    fresh = []
-    for iid, it in items.items():
-        if not it["date"]:
-            it["date"] = today_str()
-        if st["published"].get(it["path"]) == it["date"]:
-            continue
-        if st["skipped"].get(it["path"]) == it["date"]:
-            continue
-        if it["path"] in qpaths:
-            continue
-        fresh.append(it)
+    stats = {"published": 0, "skipped": 0, "queue": 0}
+    fresh_g = pick_new(st, items, qpaths, stats)
+    fresh_l = pick_new(st, litems, qpaths, stats) if LIST_PUBLISH else []
+    print(f"բաց թողնված. արդեն հրապարակված {stats['published']}, "
+          f"դեն նետված {stats['skipped']}, արդեն հերթում {stats['queue']}")
 
+    fresh = interleave(fresh_g, fresh_l)
     if fresh:
         st["queue"].extend(fresh)
-        print("հերթ մտավ:", len(fresh))
+        print("հերթ մտավ:", len(fresh), f"(gortsarq {len(fresh_g)}, list {len(fresh_l)})")
     st["seeded"] = True
 
     while len(st["queue"]) > QUEUE_MAX:
