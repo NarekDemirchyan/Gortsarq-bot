@@ -12,6 +12,8 @@ RESET_ONCE = True         # однократный сброс очереди, с
 TEST       = False
 ONLY_PRIVATE = True      # True — публикуем только частных продавцов, дилеров пропускаем
 
+LIMIT = 1000              # лимит подписи (у Telegram 1024), с запасом
+
 JINA = "https://r.jina.ai/"
 BASE = "https://auto.am"
 SITEMAPS = [f"{BASE}/sitemaps/offers-{i}.xml" for i in range(1, 11)]
@@ -179,9 +181,9 @@ def item_data(sess, iid):
     if not md or len(md.strip()) < 1500 or "Title:" not in md:
         time.sleep(3)
         md = jina(sess, f"{BASE}/ru/offer/{iid}")
-    cut = md.find("Подчеркнутое объявление")
-    if cut > 0:
-        md = md[:cut]
+    cut_pos = md.find("Подчеркнутое объявление")
+    if cut_pos > 0:
+        md = md[:cut_pos]
 
     title = ""
     m = re.search(r"^Title:\s*(.+?)(?:\s*\|\s*Auto\.am)?\s*$", md, re.M)
@@ -293,58 +295,79 @@ def hashtags(d):
     return " ".join(out[:3])
 
 
+def cut(text, n):
+    """Обрезает текст до n символов и ставит «...» в конце."""
+    text = (text or "").strip()
+    if n <= 3:
+        return ""
+    if len(text) <= n:
+        return text
+    return text[:n - 3].rstrip(" ,.;:-") + "..."
+
+
 def make_caption(sess, d):
-    lines = []
+    def join(parts):
+        return "\n\n".join(x for x in parts if x)
+
+    head = []
     if d["title"]:
-        lines.append("🚗 " + d["title"])
+        head.append("🚗 " + d["title"])
     if d["price"]:
-        lines.append("💰 " + d["price"])
+        head.append("💰 " + d["price"])
 
     spec = []
-    if d.get("mileage"):
-        spec.append("• Пробег: " + d["mileage"])
-    if d.get("body"):
-        spec.append("• Кузов: " + d["body"])
-    if d.get("fuel"):
-        spec.append("• Двигатель: " + d["fuel"])
-    if d.get("gear"):
-        spec.append("• Коробка: " + d["gear"])
-    if d.get("wheel"):
-        spec.append("• Руль: " + d["wheel"])
-    if d.get("color"):
-        spec.append("• Цвет: " + d["color"])
-    if d.get("state"):
-        spec.append("• Состояние: " + d["state"])
-    if d.get("modif"):
-        spec.append("• Модификация: " + d["modif"])
-    if d.get("salon"):
-        spec.append("• Салон: " + d["salon"])
+    for label, key in (("Пробег", "mileage"), ("Кузов", "body"),
+                       ("Двигатель", "fuel"), ("Коробка", "gear"),
+                       ("Руль", "wheel"), ("Цвет", "color"),
+                       ("Состояние", "state"), ("Модификация", "modif"),
+                       ("Салон", "salon")):
+        if d.get(key):
+            spec.append(f"• {label}: {d[key]}")
     if spec:
-        lines.append("📊 Характеристики\n" + "\n".join(spec))
+        head.append("📊 Характеристики\n" + "\n".join(spec))
 
-    if d.get("options"):
-        lines.append("⚙️ Опции\n" + d["options"][:400])
-
+    mid = []
     loc = d.get("place") or d.get("where")
     if loc:
-        lines.append("📍 " + loc)
+        mid.append("📍 " + loc)
     if d.get("date_str"):
-        lines.append("🗓 Размещено: " + d["date_str"])
+        mid.append("🗓 Размещено: " + d["date_str"])
 
+    tail = []
+    if d["phone"]:
+        tail.append("📞 " + d["phone"])
+    tags = hashtags(d)
+    if tags:
+        tail.append(tags)
+
+    options = d.get("options") or ""
     desc = d["desc"]
     if desc and not has_cyr(desc):
         desc = translate(sess, desc)
+
+    # оставшееся место делим между «Опции» и «Дополнительно»
+    OPT_H, DESC_H = "⚙️ Опции\n", "📝 Дополнительно\n"
+    budget = LIMIT - len(join(head + mid + tail)) - 4
+
+    opt_txt = ""
+    if options:
+        room = min(len(options) + len(OPT_H) + 2, budget // 3)
+        opt_txt = cut(options, room - len(OPT_H) - 2)
+        if opt_txt:
+            budget -= len(OPT_H) + len(opt_txt) + 2
+
+    desc_txt = ""
     if desc:
-        lines.append("📝 Дополнительно\n" + desc[:550])
+        desc_txt = cut(desc, budget - len(DESC_H) - 2)
 
-    if d["phone"]:
-        lines.append("📞 " + d["phone"])
-
-    tags = hashtags(d)
-    if tags:
-        lines.append(tags)
-
-    return "\n\n".join(x for x in lines if x).strip()[:1024]
+    parts = list(head)
+    if opt_txt:
+        parts.append(OPT_H + opt_txt)
+    parts += mid
+    if desc_txt:
+        parts.append(DESC_H + desc_txt)
+    parts += tail
+    return join(parts)[:1024]
 
 
 def send_url(sess, urls, caption):
