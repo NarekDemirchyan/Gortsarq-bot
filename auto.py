@@ -89,6 +89,9 @@ def translate(sess, text):
         print("  перевод недоступен:", type(e).__name__)
     return text
 
+DEALER_WORDS = ("организаци", "сотрудничаем", "наш автосалон", "наш салон",
+                "наши менеджеры", "наш менеджер")
+
 def has_cyr(s):
     return bool(re.search(r"[А-Яа-яЁё]", s or ""))
 
@@ -250,6 +253,12 @@ def item_data(sess, iid):
                  or re.search(r"sc-badge[^>]*>[\s\S]{0,400}?Дилер", md) is not None
                  or re.search(r'"dealer"\s*:\s*"y"', md) is not None)
 
+    # организация, пишущая как частник: ищем признаки в тексте (после перевода)
+    if desc and not has_cyr(desc):
+        desc = translate(sess, desc)
+    if any(w in desc.lower() for w in DEALER_WORDS):
+        is_dealer = True
+
     print(f"  {iid}: фото {len(photos)}, цена «{price}», тел {phone or '—'}, "
           f"продавец {'дилер' if is_dealer else 'частный'}")
 
@@ -262,15 +271,20 @@ def item_data(sess, iid):
             "date_str": date_str, "place": place, "options": options,
             "url": f"{BASE}/ru/offer/{iid}"}
 
+TWO_WORD_BRANDS = {"land rover", "range rover", "mercedes benz", "alfa romeo",
+                   "great wall", "rolls royce", "aston martin", "lynk co"}
+SKIP_WORDS = {"продажа", "продам", "продаётся", "продается"}
+
 def hashtags(d):
     """2-3 хештега по марке, кузову и городу."""
     out = []
     title = d.get("title") or ""
     words = [w for w in re.split(r"\s+", title) if w and w[0].isalnum()]
+    while words and words[0].lower() in SKIP_WORDS:
+        words.pop(0)                       # убираем слово «Продажа»
     if words:
         brand_words = [words[0]]
-        # «Land Rover», «Mercedes Benz» — берём два слова, если второе тоже с большой буквы
-        if len(words) > 1 and words[1][:1].isupper() and words[1][0].isalpha():
+        if len(words) > 1 and (words[0] + " " + words[1]).lower() in TWO_WORD_BRANDS:
             brand_words.append(words[1])
         brand = "".join(re.sub(r"[^0-9A-Za-zА-Яа-яЁё]", "", w) for w in brand_words)
         if len(brand) > 1:
