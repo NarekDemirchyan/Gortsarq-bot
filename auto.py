@@ -1,5 +1,10 @@
 # -*- coding: utf-8 -*-
-import os, re, json, time, requests
+import os, re, sys, json, time, requests
+
+try:
+    sys.stdout.reconfigure(line_buffering=True)   # лог виден сразу
+except Exception:
+    pass
 
 TOKEN   = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID_AUTO", "")
@@ -13,6 +18,14 @@ TEST       = False
 ONLY_PRIVATE = True      # True — публикуем только частных продавцов, дилеров пропускаем
 
 LIMIT = 1000              # лимит подписи (у Telegram 1024), с запасом
+
+# GitHub обрывает задачу через 15 минут, поэтому следим за временем сами
+START      = time.time()
+RUN_LIMIT  = 9 * 60       # после этого новые объявления не начинаем
+HARD_LIMIT = 11 * 60      # после этого прекращаем любые запросы
+
+def over(limit):
+    return time.time() - START > limit
 
 JINA = "https://r.jina.ai/"
 BASE = "https://auto.am"
@@ -43,15 +56,18 @@ def jina(sess, url, extra=None):
     h = dict(HDRS)
     if extra:
         h.update(extra)
-    for attempt in range(4):
+    for attempt in range(3):
+        if over(HARD_LIMIT):
+            print("  время вышло, jina пропущен")
+            return ""
         try:
-            r = sess.get(JINA + url, headers=h, timeout=60)
+            r = sess.get(JINA + url, headers=h, timeout=40)
             if r.status_code == 200 and not is_blocked(r.text):
                 return r.text
             print(f"  jina {r.status_code} / защита, попытка {attempt + 1}")
         except Exception as e:
             print(f"  jina ошибка: {type(e).__name__}: {e}")
-        time.sleep(10 * (attempt + 1))
+        time.sleep(5 * (attempt + 1))
     return ""
 
 def fetch_sitemap(sess, url):
@@ -100,6 +116,9 @@ def get_ids(sess):
     items = []
     seen = set()
     for sm in SITEMAPS:
+        if over(4 * 60):
+            print("  время на sitemap вышло, берём что есть")
+            break
         xml = fetch_sitemap(sess, sm)
         for block in re.findall(r"<url>(.*?)</url>", xml, re.S):
             m = re.search(r"auto\.am/(?:ru/|en/)?offer/(\d+)", block)
@@ -112,7 +131,7 @@ def get_ids(sess):
             d = DATE_RE.search(block)
             items.append((iid, d.group(1) if d else ""))
         print(f"  {sm.rsplit('/', 1)[-1]}: всего {len(items)} объявлений")
-        time.sleep(5)
+        time.sleep(1)
     return items
 
 # ---------- фотографии ----------
@@ -148,7 +167,7 @@ def bytes_from(sess, url, ref):
     h["Referer"] = ref or BASE + "/"
     h["Accept"] = "image/avif,image/webp,image/jpeg,image/*,*/*;q=0.8"
     try:
-        r = sess.get(url, headers=h, timeout=40)
+        r = sess.get(url, headers=h, timeout=30)
         if img_ok(r):
             return r.content
         print(f"  фото напрямую {r.status_code}, {len(r.content or b'')} байт")
@@ -159,6 +178,8 @@ def bytes_from(sess, url, ref):
 def photo_bytes(sess, url, ref):
     """Скачиваем сами: сначала полный размер, потом мельче. Через прокси — если напрямую не вышло."""
     for u in photo_urls(url):
+        if over(HARD_LIMIT):
+            return None
         b = bytes_from(sess, u, ref)
         if b:
             return b
@@ -166,7 +187,7 @@ def photo_bytes(sess, url, ref):
         for relay in (f"https://images.weserv.nl/?url={bare}",
                       f"https://wsrv.nl/?url={bare}"):
             try:
-                r = sess.get(relay, headers=IMG_HDRS, timeout=60)
+                r = sess.get(relay, headers=IMG_HDRS, timeout=30)
                 if img_ok(r):
                     return r.content
             except Exception:
@@ -424,7 +445,7 @@ def send(sess, d, caption):
             r = sess.post(f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup",
                           data={"chat_id": CHAT_ID,
                                 "media": json.dumps(media, ensure_ascii=False)},
-                          files=files, timeout=180)
+                          files=files, timeout=120)
             print("telegram album:", r.status_code, r.text[:200])
             if r.ok:
                 return True
@@ -435,6 +456,8 @@ def send(sess, d, caption):
         print("telegram фото:", r.status_code, r.text[:200])
         if r.ok:
             return True
+        if over(HARD_LIMIT):
+            return False
         r = sess.post(f"https://api.telegram.org/bot{TOKEN}/sendDocument",
                       data={"chat_id": CHAT_ID, "caption": caption},
                       files={"document": ("p.jpg", blobs[0])}, timeout=120)
@@ -522,6 +545,9 @@ def main():
         # пока не найдём подходящее объявление
         tries = 0
         while st["queue"] and tries < 120:
+            if over(RUN_LIMIT):
+                print("  время вышло, останавливаемся (состояние сохраним)")
+                break
             tries += 1
             iid = st["queue"].pop(0)
             ok = False
