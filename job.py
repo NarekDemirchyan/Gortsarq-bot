@@ -129,7 +129,7 @@ JF_LABELS = sorted(("Աշխատանքի տեսակը", "Աշխատանքային
                     "Նախընտրելի տարիք", "Հեռ. համար", "Վերջնաժամկետը", "Վերջնաժամկետ",
                     "Աշխատավայր", "Աշխատավարձ", "Կրթություն", "Գրաֆիկ", "Վայրը",
                     "Ոլորտ", "Փորձ", "Սեռ", "Հեռ", "Դրույք"), key=len, reverse=True)
-LABEL_SPLIT = re.compile("(" + "|".join(re.escape(x) for x in JF_LABELS) + r")(?=\s*[`\u055d:\u0589])")
+LABEL_SPLIT = re.compile("(" + "|".join(re.escape(x) for x in JF_LABELS) + r")(?=\s*[`\u055d:\u0589]|\s*$)")
 STOP_LINES = ("Ամբողջությամբ կարդալ", "Տեսնել ավելին", "Դիմել", "Կարդալ ավելին")
 STOP_WORDS = ("Ընկերության մասին", "Տարածեք հայտարարությունը",
               "Ներբեռնեք", "ներբեռնեք", "անվճար հավելված",
@@ -275,6 +275,19 @@ def title_of(html_text, tags=("h1",)):
         return clean(text_of(m.group(1)).split("|")[0])
     return ""
 
+# Կայքերի սեփական համարները (footer-ում են), որոնք երբեք հայտարարության համար չեն
+SITE_PHONES = ("+374 94 211 012",)
+
+def core_html(h):
+    """Հայտարարության HTML-ը մինչև footer-ը և «Նմանատիպ աշխատանքներ» բաժինը,
+    որ կայքի սեփական հեռախոսը (footer-ի tel: հղումը) չընկնի հայտարարության մեջ"""
+    cut = len(h)
+    for mark in ("<footer", "Նմանատիպ աշխատանքներ"):
+        k = h.find(mark)
+        if 500 < k < cut:
+            cut = k
+    return h[:cut]
+
 def norm_phone(raw):
     """Վերադարձնում է միայն ճիշտ հայկական համար (+374 XX XXX XXX), այլապես դատարկ տող"""
     digits = re.sub(r"\D", "", raw)
@@ -292,7 +305,7 @@ def phones_of(html_text, t):
     res = []
     for p in raw:
         p = norm_phone(p)
-        if p and p not in res:
+        if p and p not in res and p not in SITE_PHONES:
             res.append(p)
     return res[:2]
 
@@ -519,7 +532,7 @@ def parse_am(html_text, path):
         "exp": field(block, "Աշխատանքային փորձ")[:50],
         "ind": ind[:90],
         "deadline": deadline_of(t),
-        "phones": phones_of(html_text, t),
+        "phones": phones_of(core_html(html_text), t),
         "sections": clean_sections,
         "tags": tags_of(title, ind),
         "hy": is_armenian(title, body),
@@ -732,7 +745,7 @@ def parse_jf(html_text, pid):
         "exp": lab("Աշխատանքային փորձ", "Փորձ")[:50],
         "ind": ind[:90],
         "deadline": deadline_of(t),
-        "phones": phones_of(html_text, t),
+        "phones": phones_of(core_html(html_text), t),
         "sections": jf_sections(t, title, company),
         "tags": tags_of(title, ind),
         "hy": is_armenian(title, t),
@@ -1046,12 +1059,17 @@ def main():
         print_stats()
         return
 
+    had_queue = bool(st["queue"])
     if publish_window():
         publish(sess, st)
     else:
         print("գիշերային ժամ, չի հրապարակվում, միայն հավաքում է")
 
     collect(sess, st, COLLECT_SECONDS)
+
+    # Եթե հերթը դատարկ էր, իսկ հավաքելիս նոր հայտարարություն եկավ, հրապարակվում է անմիջապես
+    if publish_window() and not had_queue and st["queue"]:
+        publish(sess, st)
     print_stats()
     print("վերջ. հերթում՝", len(st["queue"]))
 
