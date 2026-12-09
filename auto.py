@@ -2,56 +2,95 @@
 import os, re, sys, json, time, requests
 
 try:
-    sys.stdout.reconfigure(line_buffering=True)   # лог виден сразу
+    sys.stdout.reconfigure(line_buffering=True)
 except Exception:
     pass
 
 TOKEN   = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID_AUTO", "")
 
-STATE      = "state_auto.json"
-INTERVAL   = 0           # пауза не нужна: публикуем на каждом запуске (каждые 15 минут)
-QUEUE_MAX  = 2000         # максимум объявлений в очереди
-FRESH_DAYS = 7            # берём объявления за последние 7 суток
-RESET_ONCE = True         # однократный сброс очереди, сработает один раз
-TEST       = False
-ONLY_PRIVATE = True      # True — публикуем только частных продавцов, дилеров пропускаем
+STATE        = "state_auto.json"
+INTERVAL     = 0
+QUEUE_MAX    = 2000
+FRESH_DAYS   = 7
+RESET_ONCE   = True
+TEST         = False
+ONLY_PRIVATE = True
+LIMIT        = 1000
 
-LIMIT = 1000              # лимит подписи (у Telegram 1024), с запасом
-
-# GitHub обрывает задачу через 15 минут, поэтому следим за временем сами
 START      = time.time()
-RUN_LIMIT  = 9 * 60       # после этого новые объявления не начинаем
-HARD_LIMIT = 11 * 60      # после этого прекращаем любые запросы
+RUN_LIMIT  = 9 * 60
+HARD_LIMIT = 11 * 60
 
 def over(limit):
     return time.time() - START > limit
 
 JINA = "https://r.jina.ai/"
 JINA_KEY = os.environ.get("JINA_API_KEY", "")
-BASE = "https://auto.am"
-SITEMAPS = [f"{BASE}/sitemaps/offers-{i}.xml" for i in range(1, 11)]
+
+SOURCES = [
+    {"name": "ivi",      "url": "https://ivi.am/search/transport/avtomeqenaner/cars/"},
+    {"name": "gortsarq", "url": "https://gortsarq.am/ru/2378c-legkovye-avtomobili/"},
+    {"name": "igma",     "url": "https://igma.am/hy/listings/207"},
+]
+
 HDRS = {"User-Agent": "curl/8.5.0"}
 
-# для картинок — обычный браузерный заголовок, иначе сайт отдаёт заглушку
 IMG_HDRS = {
-    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    ),
     "Accept-Language": "ru,hy;q=0.9,en;q=0.8",
 }
 
-DATE_RE = re.compile(r"<lastmod>(\d{4}-\d{2}-\d{2})")
-BLOCKED = ("just a moment", "attention required", "enable javascript",
-           "checking your browser", "cloudflare")
+BLOCKED = (
+    "just a moment",
+    "attention required",
+    "enable javascript",
+    "checking your browser",
+    "cloudflare",
+)
 
-# один снимок в трёх размерах: полный (без приставки), m- и s-
-PHOTO_RE = re.compile(
-    r"https://auto\.am/static/offers/(\d+)/(?:[ms]-)?([0-9a-f]{8,})\.(webp|jpg|jpeg|png)",
-    re.I)
+DEALER_WORDS = (
+    "организаци",
+    "сотрудничаем",
+    "наш автосалон",
+    "наш салон",
+    "наши менеджеры",
+    "наш менеджер",
+    "автосалон",
+    "дилер",
+)
+
+CAR_BRANDS_AND_WORDS = (
+    "toyota", "nissan", "mercedes", "bmw", "audi", "volkswagen", "vw", "hyundai",
+    "kia", "lexus", "mitsubishi", "ford", "chevrolet", "opel", "honda", "mazda",
+    "subaru", "porsche", "volvo", "peugeot", "renault", "citroen", "skoda",
+    "jeep", "land rover", "range rover", "fiat", "suzuki", "infiniti", "acura",
+    "changan", "geely", "byd", "zeekr", "tesla", "lada", "ваз", "газ",
+    "ավտոմեքենա", "մեքենա", "автомобил", "машин", "внедорожник", "седан",
+    "хетчбэк", "хэтчбек", "универсал", "купе", "кабриолет", "пикап", "минивэн",
+    "пробег", "վազք", "растоможен", "մաքսազերծված", "коробка", "двигатель",
+)
+
+NOT_CAR_WORDS = (
+    "ноутбук", "пылесос", "морозильник", "холодильник", "телевизор", "смартфон",
+    "iphone", "сапог", "обувь", "одежда", "куртка", "платье", "диван", "стол",
+    "стул", "кровать", "квартира", "дом", "участок", "հողատարածք", "բնակարան",
+    "սառցարան", "լվացքի մեքենա", "հեռուստացույց", "կոշիկ", "հագուստ", "կահույք",
+    "посудомой", "микроволнов", "кондиционер", "дрель", "перфоратор", "сок", "հյութ",
+)
+
+def is_car(text):
+    low = (text or "").lower()
+    if any(w in low for w in NOT_CAR_WORDS):
+        return False
+    return any(w in low for w in CAR_BRANDS_AND_WORDS)
 
 def is_blocked(text):
     t = (text or "").strip()
-    return len(t) < 800 or any(m in t.lower() for m in BLOCKED)
+    return len(t) < 400 or any(m in t.lower() for m in BLOCKED)
 
 def jina(sess, url, extra=None):
     h = dict(HDRS)
@@ -76,35 +115,28 @@ def jina(sess, url, extra=None):
         time.sleep(5 * (attempt + 1))
     return ""
 
-def fetch_sitemap(sess, url):
-    try:
-        r = sess.get(url, headers=HDRS, timeout=60)
-        if r.status_code == 200 and "<urlset" in r.text:
-            return r.text
-        print(f"  sitemap напрямую: код {r.status_code}, {len(r.text)} байт")
-    except Exception as e:
-        print("  sitemap ошибка:", type(e).__name__)
-    return jina(sess, url)
-
 def today_iso():
     return time.strftime("%Y-%m-%d", time.gmtime(time.time() + 4 * 3600))
 
-def last_days(n):
-    # даты сайта (ГГГГ-ММ-ДД) за последние n суток по Еревану (UTC+4)
-    out = set()
-    base = time.time() + 4 * 3600
-    for k in range(n + 1):
-        out.add(time.strftime("%Y-%m-%d", time.gmtime(base - k * 24 * 3600)))
-    return out
+def has_cyr(s):
+    return bool(re.search(r"[А-Яа-яЁё]", s or ""))
 
 def translate(sess, text):
     text = (text or "").strip()
     if not text:
         return text
     try:
-        r = sess.get("https://translate.googleapis.com/translate_a/single",
-                     params={"client": "gtx", "sl": "auto", "tl": "ru",
-                             "dt": "t", "q": text[:2000]}, timeout=30)
+        r = sess.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={
+                "client": "gtx",
+                "sl": "auto",
+                "tl": "ru",
+                "dt": "t",
+                "q": text[:2000],
+            },
+            timeout=30,
+        )
         res = "".join(p[0] for p in r.json()[0] if p and p[0]).strip()
         if res:
             return res
@@ -112,55 +144,101 @@ def translate(sess, text):
         print("  перевод недоступен:", type(e).__name__)
     return text
 
-DEALER_WORDS = ("организаци", "сотрудничаем", "наш автосалон", "наш салон",
-                "наши менеджеры", "наш менеджер")
+def is_valid_offer_url(src_name, base_url, u):
+    u_clean = u.rstrip(".,);]").split("#")[0]
+    if not u_clean or u_clean == base_url:
+        return False
+    path = re.sub(r"^https?://[^/]+", "", u_clean).rstrip("/")
+    if not path or path in ("/", "/hy", "/ru", "/en"):
+        return False
+    if src_name == "ivi":
+        return "ivi.am" in u_clean and "/search/" not in path and len(path) > 5
+    if src_name == "gortsarq":
+        return "gortsarq.am" in u_clean and "2378c-" not in path and re.search(r"/\d+", path) is not None
+    if src_name == "igma":
+        return "igma.am" in u_clean and "/listings/" not in path and re.search(r"/\d+", path) is not None
+    return False
 
-def has_cyr(s):
-    return bool(re.search(r"[А-Яа-яЁё]", s or ""))
-
-def get_ids(sess):
-    """Список (id, дата последнего изменения) из sitemap."""
-    items = []
+def extract_offer_urls(src_name, base_url, md):
+    urls = []
     seen = set()
-    for sm in SITEMAPS:
-        if over(4 * 60):
-            print("  время на sitemap вышло, берём что есть")
-            break
-        xml = fetch_sitemap(sess, sm)
-        for block in re.findall(r"<url>(.*?)</url>", xml, re.S):
-            m = re.search(r"auto\.am/(?:ru/|en/)?offer/(\d+)", block)
-            if not m:
-                continue
-            iid = m.group(1)
-            if iid in seen:
-                continue
-            seen.add(iid)
-            d = DATE_RE.search(block)
-            items.append((iid, d.group(1) if d else ""))
-        print(f"  {sm.rsplit('/', 1)[-1]}: всего {len(items)} объявлений")
-        time.sleep(1)
-    return items
-
-# ---------- фотографии ----------
-
-def photo_urls(u):
-    """Варианты одного снимка: сначала полный, потом m-, потом s-."""
-    m = PHOTO_RE.search(u or "")
-    if not m:
-        return [u]
-    base = f"https://auto.am/static/offers/{m.group(1)}/"
-    h = m.group(2).lower()
-    ext = m.group(3).lower()
-    return [f"{base}{h}.{ext}", f"{base}m-{h}.{ext}", f"{base}s-{h}.{ext}"]
-
-def collect_photos(md, iid):
-    out, seen = [], set()
-    for m in PHOTO_RE.finditer(md):
-        h = m.group(2).lower()
-        if h in seen:
+    for u in re.findall(r"https?://[^\s\)\]>\"']+", md):
+        u_clean = u.rstrip(".,);]").split("#")[0]
+        if u_clean in seen:
             continue
-        seen.add(h)
-        out.append(f"https://auto.am/static/offers/{m.group(1)}/{h}.{m.group(3).lower()}")
+        if is_valid_offer_url(src_name, base_url, u_clean):
+            seen.add(u_clean)
+            urls.append(u_clean)
+    return urls
+
+def get_offers(sess):
+    offers = []
+    for src in SOURCES:
+        if over(4 * 60):
+            print("  время на сбор ссылок вышло, берём что есть")
+            break
+        md = jina(sess, src["url"])
+        if not md:
+            print(f"  {src['name']}: пустой ответ")
+            continue
+        found = extract_offer_urls(src["name"], src["url"], md)
+        for u in found:
+            offers.append((src["name"], u, ""))
+        print(f"  {src['name']}: найдено ссылок {len(found)}")
+        time.sleep(1)
+    return offers
+
+def guess_source(url_or_id):
+    s = str(url_or_id or "").lower()
+    for src in SOURCES:
+        if src["name"] in s:
+            return src["name"]
+    return SOURCES[0]["name"]
+
+def normalize_queue(queue):
+    norm = []
+    for item in queue or []:
+        if isinstance(item, dict) and item.get("url"):
+            u = item["url"]
+            src = item.get("source") or guess_source(u)
+            if is_valid_offer_url(src, "", u):
+                norm.append({"source": src, "url": u})
+        elif isinstance(item, str) and item.strip().startswith("http"):
+            u = item.strip()
+            src = guess_source(u)
+            if is_valid_offer_url(src, "", u):
+                norm.append({"source": src, "url": u})
+    return norm
+
+def interleave_by_source(items):
+    """Чередуем объявления: сайт 1, сайт 2, сайт 3, сайт 1..."""
+    norm_items = normalize_queue(items)
+    buckets = {src["name"]: [] for src in SOURCES}
+    order = [src["name"] for src in SOURCES]
+    for item in norm_items:
+        s = item["source"]
+        buckets.setdefault(s, []).append(item)
+        if s not in order:
+            order.append(s)
+
+    out = []
+    while True:
+        moved = False
+        for s in order:
+            if buckets.get(s):
+                out.append(buckets[s].pop(0))
+                moved = True
+        if not moved:
+            break
+    return out
+
+def collect_photos(md):
+    out, seen = [], set()
+    for m in re.finditer(r"https?://[^\s\)\]>\"']+\.(?:webp|jpg|jpeg|png)", md, re.I):
+        u = m.group(0).rstrip(".,);]")
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
     return out[:10]
 
 def img_ok(r):
@@ -171,7 +249,7 @@ def img_ok(r):
 
 def bytes_from(sess, url, ref):
     h = dict(IMG_HDRS)
-    h["Referer"] = ref or BASE + "/"
+    h["Referer"] = ref
     h["Accept"] = "image/avif,image/webp,image/jpeg,image/*,*/*;q=0.8"
     try:
         r = sess.get(url, headers=h, timeout=30)
@@ -183,59 +261,105 @@ def bytes_from(sess, url, ref):
     return None
 
 def photo_bytes(sess, url, ref):
-    """Скачиваем сами: сначала полный размер, потом мельче. Через прокси — если напрямую не вышло."""
-    for u in photo_urls(url):
-        if over(HARD_LIMIT):
-            return None
-        b = bytes_from(sess, u, ref)
-        if b:
-            return b
-        bare = u.split("://", 1)[-1]
-        for relay in (f"https://images.weserv.nl/?url={bare}",
-                      f"https://wsrv.nl/?url={bare}"):
-            try:
-                r = sess.get(relay, headers=IMG_HDRS, timeout=30)
-                if img_ok(r):
-                    return r.content
-            except Exception:
-                pass
+    if over(HARD_LIMIT):
+        return None
+    b = bytes_from(sess, url, ref)
+    if b:
+        return b
+    bare = url.split("://", 1)[-1]
+    for relay in (f"https://images.weserv.nl/?url={bare}", f"https://wsrv.nl/?url={bare}"):
+        try:
+            r = sess.get(relay, headers=IMG_HDRS, timeout=30)
+            if img_ok(r):
+                return r.content
+        except Exception:
+            pass
     print("  фото не скачалось:", url)
     return None
 
-def field(md, name):
-    m = re.search(rf"^{re.escape(name)}\s+([^\n\"]+?)(?:\s*\"|$)", md, re.M)
-    return m.group(1).strip() if m else ""
+def field(md, names):
+    for name in names:
+        m = re.search(rf"(?:^|\n|\*|-)\s*{re.escape(name)}\s*[:\-–—]?\s*([^\n\"]+?)(?:\s*\"|$)", md, re.M | re.I)
+        if m:
+            val = m.group(1).strip(" *|-")
+            if val and len(val) < 100:
+                return val
+    return ""
 
-def item_data(sess, iid):
-    md = jina(sess, f"{BASE}/ru/offer/{iid}")
-    # сайт иногда отдаёт пустую страницу — пробуем ещё раз
-    if not md or len(md.strip()) < 1500 or "Title:" not in md:
+def clean_block(md):
+    lines = []
+    skip_prefixes = ("Title:", "URL Source:", "Published Time:", "Markdown Content:")
+    for line in (md or "").splitlines():
+        s = line.strip()
+        if not s or any(s.startswith(p) for p in skip_prefixes):
+            continue
+        s = re.sub(r"!\[[^\]]*\]\([^\)]*\)", "", s)
+        s = re.sub(r"\[([^\]]+)\]\([^\)]*\)", r"\1", s)
+        s = re.sub(r"[*_`]+", "", s)
+        s = re.sub(r"https?://\S+", "", s)
+        s = " ".join(s.split()).strip()
+        if s:
+            lines.append(s)
+    return "\n".join(lines)
+
+def item_data(sess, source_name, offer_url):
+    md = jina(sess, offer_url)
+    if not md or len(md.strip()) < 800:
         time.sleep(3)
-        md = jina(sess, f"{BASE}/ru/offer/{iid}")
-    cut_pos = md.find("Подчеркнутое объявление")
-    if cut_pos > 0:
-        md = md[:cut_pos]
+        md = jina(sess, offer_url)
 
-    title = ""
-    m = re.search(r"^Title:\s*(.+?)(?:\s*\|\s*Auto\.am)?\s*$", md, re.M)
+    clean_txt = clean_block(md)
+
+    raw_title = ""
+    m = re.search(r"^Title:\s*(.+)$", md, re.M)
     if m:
-        title = m.group(1).strip()
+        raw_title = re.sub(r"[*_`]+", "", m.group(1)).strip()
+    if not raw_title and clean_txt:
+        raw_title = clean_txt.splitlines()[0][:100]
 
-    usd = re.search(r"([\d][\d\s]*)\s*\$", md)
-    amd = re.search(r"([\d][\d\s]*)\s*֏", md)
+    if not is_car(raw_title + "\n" + clean_txt[:500]):
+        return {
+            "source": source_name,
+            "title": "",
+            "price": "",
+            "specs": "",
+            "where": "",
+            "desc": "",
+            "phone": "",
+            "photos": [],
+            "is_dealer": False,
+            "mileage": "", "body": "", "fuel": "", "gear": "",
+            "wheel": "", "color": "", "state": "", "modif": "", "salon": "",
+            "date_str": "", "place": "", "options": "",
+        }
+
+    title = raw_title if has_cyr(raw_title) else translate(sess, raw_title)
+
+    usd = re.search(r"([\d][\d\s]{0,10})\s*\$", clean_txt)
+    amd = re.search(r"([\d][\d\s]{0,12})\s*(?:֏|դր)", clean_txt)
     price = " · ".join(x for x in [
-        f"{usd.group(1).strip()} $" if usd else "",
-        f"{amd.group(1).strip()} ֏" if amd else ""] if x)
+        f"{' '.join(usd.group(1).split())} $" if usd else "",
+        f"{' '.join(amd.group(1).split())} ֏" if amd else "",
+    ] if x)
 
-    gear   = field(md, "Коробка передач")
-    fuel   = field(md, "Двигатель")
-    body   = field(md, "Тип кузова")
-    color  = field(md, "Цвет")
-    wheel  = field(md, "Руль")
-    state  = field(md, "Состояние")
-    mileage= field(md, "Пробег")
-    modif  = field(md, "Модификация")
-    salon  = field(md, "Салон") or field(md, "Декор")
+    mileage = field(clean_txt, ["Пробег", "Վազք", "Mileage"])
+    body    = field(clean_txt, ["Кузов", "Тип кузова", "Թափք", "Body"])
+    fuel    = field(clean_txt, ["Двигатель", "Շարժիչ", "Fuel", "Engine"])
+    gear    = field(clean_txt, ["Коробка передач", "Коробка", "Փոխանցման տուփ", "Transmission"])
+    wheel   = field(clean_txt, ["Руль", "Ղեկ", "Steering"])
+    color   = field(clean_txt, ["Цвет", "Գույն", "Color"])
+    state   = field(clean_txt, ["Состояние", "Վիճակ", "Condition"])
+    modif   = field(clean_txt, ["Модификация", "Մոդիֆիկացիա"])
+    salon   = field(clean_txt, ["Салон", "Декор", "Սրահ"])
+
+    body  = body  if has_cyr(body)  else translate(sess, body)
+    fuel  = fuel  if has_cyr(fuel)  else translate(sess, fuel)
+    gear  = gear  if has_cyr(gear)  else translate(sess, gear)
+    wheel = wheel if has_cyr(wheel) else translate(sess, wheel)
+    color = color if has_cyr(color) else translate(sess, color)
+    state = state if has_cyr(state) else translate(sess, state)
+    modif = modif if has_cyr(modif) else translate(sess, modif)
+    salon = salon if has_cyr(salon) else translate(sess, salon)
 
     specs = " · ".join(x for x in (
         ("Пробег " + mileage) if mileage else "",
@@ -246,17 +370,34 @@ def item_data(sess, iid):
 
     date_str = ""
     place = ""
-    m = re.search(r"(\d{2}\.\d{2}\.\d{4})\s+([А-ЯЁ][^\n]{2,60})", md)
+    m = re.search(r"(\d{2}\.\d{2}\.\d{4})\s+([^\n]{2,60})", clean_txt)
     if m:
         date_str = m.group(1)
         place = m.group(2).strip()
-    where = " · ".join(x for x in [place] if x)
+    if not date_str:
+        dm = re.search(r"\b(\d{2}\.\d{2}\.\d{4})\b", clean_txt)
+        if dm:
+            date_str = dm.group(1)
+    if not place:
+        for city_hy, city_ru in (
+            ("Երևան", "Ереван"), ("Գյումրի", "Гюмри"), ("Վանաձոր", "Ванадзор"),
+            ("Աբովյան", "Абовян"), ("Էջմիածին", "Эчмиадзин"), ("Արմավիր", "Армавир"),
+            ("Արարատ", "Арарат"), ("Իջևան", "Иджеван"),
+        ):
+            if city_hy in clean_txt or city_ru.lower() in clean_txt.lower():
+                place = f"Армения, {city_ru}"
+                break
+    elif not has_cyr(place):
+        place = translate(sess, place)
 
-    options = field(md, "Опции") or field(md, "Օպցիաներ")
+    where = " · ".join(x for x in [place] if x)
+    options = field(clean_txt, ["Опции", "Օպցիաներ", "Options"])
+    if options and not has_cyr(options):
+        options = translate(sess, options)
 
     desc = ""
-    m = re.search(r"Дополнительно\s*\n+(.+?)(?:\n\s*(?:Продавец|Похожие)\b|\Z)",
-                  md, re.S)
+    m = re.search(r"(?:Дополнительно|Լրացուցիչ)\s*\n+(.+?)(?:\n\s*(?:Продавец|Похожие|Նմանատիպ)\b|\Z)",
+                  clean_txt, re.S | re.I)
     if m:
         parts, seen = [], set()
         for p in m.group(1).split("\n"):
@@ -265,6 +406,12 @@ def item_data(sess, iid):
                 seen.add(p)
                 parts.append(p)
         desc = " ".join(parts)[:900]
+    else:
+        lines = [ln for ln in clean_txt.splitlines() if ln != raw_title]
+        desc = " ".join(lines)[:900]
+
+    if desc and not has_cyr(desc):
+        desc = translate(sess, desc)
 
     phone = ""
     m = re.search(r"tel:(\+?\d+)", md)
@@ -273,43 +420,33 @@ def item_data(sess, iid):
         if phone.startswith("+374") and len(phone) == 12:
             phone = f"{phone[:4]} {phone[4:6]} {phone[6:]}"
 
-    photos = collect_photos(md, iid)
+    photos = collect_photos(md)
+    is_dealer = ("/static/dealers/" in md or any(w in (desc + "\n" + clean_txt).lower() for w in DEALER_WORDS))
 
-    # дилер или частник: у дилера логотип лежит в /static/dealers/,
-    # у частного аккаунта — в /static/account/; плюс метка «Дилер» и dealer:"y"
-    is_dealer = ("/static/dealers/" in md
-                 or re.search(r"sc-badge[^>]*>[\s\S]{0,400}?Дилер", md) is not None
-                 or re.search(r'"dealer"\s*:\s*"y"', md) is not None)
-
-    # организация, пишущая как частник: ищем признаки в тексте (после перевода)
-    if desc and not has_cyr(desc):
-        desc = translate(sess, desc)
-    if any(w in desc.lower() for w in DEALER_WORDS):
-        is_dealer = True
-
-    print(f"  {iid}: фото {len(photos)}, цена «{price}», тел {phone or '—'}, "
+    print(f"  {source_name}: фото {len(photos)}, цена «{price}», тел {phone or '—'}, "
           f"продавец {'дилер' if is_dealer else 'частный'}")
 
-    return {"title": title, "price": price, "specs": specs, "where": where,
-            "desc": desc, "phone": phone, "photos": photos,
-            "is_dealer": is_dealer,
-            "mileage": mileage, "body": body, "fuel": fuel, "gear": gear,
-            "wheel": wheel, "color": color, "state": state,
-            "modif": modif, "salon": salon,
-            "date_str": date_str, "place": place, "options": options,
-            "url": f"{BASE}/ru/offer/{iid}"}
+    return {
+        "source": source_name,
+        "title": title, "price": price, "specs": specs, "where": where,
+        "desc": desc, "phone": phone, "photos": photos,
+        "is_dealer": is_dealer,
+        "mileage": mileage, "body": body, "fuel": fuel, "gear": gear,
+        "wheel": wheel, "color": color, "state": state,
+        "modif": modif, "salon": salon,
+        "date_str": date_str, "place": place, "options": options,
+    }
 
 TWO_WORD_BRANDS = {"land rover", "range rover", "mercedes benz", "alfa romeo",
                    "great wall", "rolls royce", "aston martin", "lynk co"}
 SKIP_WORDS = {"продажа", "продам", "продаётся", "продается"}
 
 def hashtags(d):
-    """2-3 хештега по марке, кузову и городу."""
     out = []
     title = d.get("title") or ""
     words = [w for w in re.split(r"\s+", title) if w and w[0].isalnum()]
     while words and words[0].lower() in SKIP_WORDS:
-        words.pop(0)                       # убираем слово «Продажа»
+        words.pop(0)
     if words:
         brand_words = [words[0]]
         if len(words) > 1 and (words[0] + " " + words[1]).lower() in TWO_WORD_BRANDS:
@@ -336,9 +473,7 @@ def hashtags(d):
         out.append("#автомобиль")
     return " ".join(out[:3])
 
-
 def cut(text, n):
-    """Обрезает текст до n символов и ставит «...» в конце."""
     text = (text or "").strip()
     if n <= 3:
         return ""
@@ -346,15 +481,14 @@ def cut(text, n):
         return text
     return text[:n - 3].rstrip(" ,.;:-") + "..."
 
-
 def make_caption(sess, d):
     def join(parts):
         return "\n\n".join(x for x in parts if x)
 
     head = []
-    if d["title"]:
+    if d.get("title"):
         head.append("🚗 " + d["title"])
-    if d["price"]:
+    if d.get("price"):
         head.append("💰 " + d["price"])
 
     spec = []
@@ -376,18 +510,17 @@ def make_caption(sess, d):
         mid.append("🗓 Размещено: " + d["date_str"])
 
     tail = []
-    if d["phone"]:
+    if d.get("phone"):
         tail.append("📞 " + d["phone"])
     tags = hashtags(d)
     if tags:
         tail.append(tags)
 
     options = d.get("options") or ""
-    desc = d["desc"]
+    desc = d.get("desc") or ""
     if desc and not has_cyr(desc):
         desc = translate(sess, desc)
 
-    # оставшееся место делим между «Опции» и «Дополнительно»
     OPT_H, DESC_H = "⚙️ Опции\n", "📝 Дополнительно\n"
     budget = LIMIT - len(join(head + mid + tail)) - 4
 
@@ -411,35 +544,11 @@ def make_caption(sess, d):
     parts += tail
     return join(parts)[:1024]
 
-
-def send_url(sess, urls, caption):
-    """Запасной путь: отдаём ссылки Telegram-у, если скачать не получилось."""
-    if len(urls) >= 2:
-        media = [{"type": "photo", "media": urls[0], "caption": caption}]
-        for p in urls[1:10]:
-            media.append({"type": "photo", "media": p})
-        r = sess.post(f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup",
-                      data={"chat_id": CHAT_ID,
-                            "media": json.dumps(media, ensure_ascii=False)},
-                      timeout=90)
-        print("telegram album (ссылки):", r.status_code, r.text[:200])
-        if r.ok:
-            return True
-    if urls:
-        r = sess.post(f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
-                      data={"chat_id": CHAT_ID, "photo": urls[0],
-                            "caption": caption}, timeout=60)
-    else:
-        r = sess.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                      data={"chat_id": CHAT_ID, "text": caption}, timeout=40)
-    print("telegram (ссылки):", r.status_code, r.text[:200])
-    return r.ok
-
 def send(sess, d, caption):
-    """Скачиваем снимки сами и отправляем файлом — так качество полное."""
     blobs = []
+    ref = f"https://{d['source']}.am/"
     for u in d["photos"][:10]:
-        b = photo_bytes(sess, u, d["url"])
+        b = photo_bytes(sess, u, ref)
         if b:
             blobs.append(b)
 
@@ -449,41 +558,48 @@ def send(sess, d, caption):
             media = [{"type": "photo", "media": "attach://p0", "caption": caption}]
             for i in range(1, len(blobs)):
                 media.append({"type": "photo", "media": f"attach://p{i}"})
-            r = sess.post(f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup",
-                          data={"chat_id": CHAT_ID,
-                                "media": json.dumps(media, ensure_ascii=False)},
-                          files=files, timeout=120)
+            r = sess.post(
+                f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup",
+                data={"chat_id": CHAT_ID, "media": json.dumps(media, ensure_ascii=False)},
+                files=files,
+                timeout=120,
+            )
             print("telegram album:", r.status_code, r.text[:200])
             if r.ok:
                 return True
             print("  альбом не прошёл, пробуем одним снимком")
-        r = sess.post(f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
-                      data={"chat_id": CHAT_ID, "caption": caption},
-                      files={"photo": ("p.jpg", blobs[0])}, timeout=120)
+        r = sess.post(
+            f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
+            data={"chat_id": CHAT_ID, "caption": caption},
+            files={"photo": ("p.jpg", blobs[0])},
+            timeout=120,
+        )
         print("telegram фото:", r.status_code, r.text[:200])
         if r.ok:
             return True
         if over(HARD_LIMIT):
             return False
-        r = sess.post(f"https://api.telegram.org/bot{TOKEN}/sendDocument",
-                      data={"chat_id": CHAT_ID, "caption": caption},
-                      files={"document": ("p.jpg", blobs[0])}, timeout=120)
+        r = sess.post(
+            f"https://api.telegram.org/bot{TOKEN}/sendDocument",
+            data={"chat_id": CHAT_ID, "caption": caption},
+            files={"document": ("p.jpg", blobs[0])},
+            timeout=120,
+        )
         print("telegram файлом:", r.status_code, r.text[:200])
         return bool(r.ok)
 
-    print("  снимки не скачались, пробуем ссылками")
-    cand = [photo_urls(u) for u in d["photos"][:10]]
-    for variant in (0, 1):
-        urls = [c[variant] for c in cand if len(c) > variant]
-        if urls and send_url(sess, urls, caption):
-            return True
-    return send_url(sess, [], caption)
+    r = sess.post(
+        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+        data={"chat_id": CHAT_ID, "text": caption},
+        timeout=40,
+    )
+    print("telegram текст:", r.status_code, r.text[:200])
+    return bool(r.ok)
 
 def load():
     if os.path.exists(STATE):
         return json.load(open(STATE, encoding="utf-8"))
-    return {"seen": {}, "queue": [], "last_publish": 0,
-            "published": {}, "failed": {}}
+    return {"seen": {}, "queue": [], "last_publish": 0, "published": {}, "failed": {}}
 
 def save(st):
     json.dump(st, open(STATE, "w", encoding="utf-8"), ensure_ascii=False)
@@ -491,17 +607,7 @@ def save(st):
 def main():
     st = load()
     st.setdefault("seen", {})
-    if isinstance(st["seen"], list):          # старый формат — просто список номеров
-        st["seen"] = {i: "" for i in st["seen"]}
-    if st.get("seen_ver", 1) < 2:
-        # снимаем метку, которую поставила прошлая версия: дата «сегодня»
-        # у неизвестных объявлений означала «дата не менялась» и глушила обновления
-        n = sum(1 for v in st["seen"].values() if v == today_iso())
-        st["seen"] = {k: ("" if v == today_iso() else v)
-                      for k, v in st["seen"].items()}
-        st["seen_ver"] = 2
-        print("снята метка старого формата:", n)
-    st.setdefault("queue", [])
+    st["queue"] = normalize_queue(st.get("queue"))
     st.setdefault("failed", {})
     st.setdefault("published", {})
     st.setdefault("last_publish", 0)
@@ -511,36 +617,29 @@ def main():
         st["reset_done"] = True
         print("первый запуск новой версии")
 
-    items = get_ids(sess)
-    print("всего объявлений в sitemap:", len(items))
+    raw_offers = get_offers(sess)
+    print("всего найдено ссылок:", len(raw_offers))
 
-    if TEST:
-        if items:
-            d = item_data(sess, items[0][0])
+    if TEST and raw_offers:
+        s_name, u_url, _ = raw_offers[0]
+        d = item_data(sess, s_name, u_url)
+        if d.get("title") or d.get("price"):
             send(sess, d, make_caption(sess, d))
         return
 
-    ok_dates = last_days(FRESH_DAYS)
-    in_queue = set(st["queue"])
-    fresh = []
-    for iid, date in items:
-        if date and date not in ok_dates:
-            continue                   # старше 7 суток — не берём вовсе
-        prev = st["seen"].get(iid, "")
-        if prev and (not date or date <= prev):
-            continue                   # уже знаем и дата не обновилась
-        st["seen"][iid] = date or prev or today_iso()
-        if iid in in_queue:
+    queued_urls = {x["url"] for x in st["queue"] if isinstance(x, dict)}
+    new_items = []
+    for src_name, offer_url, date in raw_offers:
+        if offer_url in st["published"] or offer_url in queued_urls:
             continue
-        fresh.append(iid)
+        st["seen"][offer_url] = date or today_iso()
+        new_items.append({"source": src_name, "url": offer_url})
 
-    if len(st["seen"]) > 20000:
-        keep = list(st["seen"])[-20000:]
-        st["seen"] = {k: st["seen"][k] for k in keep}
+    if new_items:
+        st["queue"].extend(interleave_by_source(new_items))
+        st["queue"] = interleave_by_source(st["queue"])
+        print("новых в очередь:", len(new_items))
 
-    if fresh:
-        st["queue"].extend(fresh)
-        print("новых и обновлённых в очередь:", len(fresh))
     while len(st["queue"]) > QUEUE_MAX:
         st["queue"].pop(0)
 
@@ -548,28 +647,25 @@ def main():
     print("очередь:", len(st["queue"]))
 
     if st["queue"] and now - st["last_publish"] >= INTERVAL:
-        # публикуем ОБЯЗАТЕЛЬНО одну карточку за запуск: идём по очереди,
-        # пока не найдём подходящее объявление
         tries = 0
         while st["queue"] and tries < 120:
             if over(RUN_LIMIT):
                 print("  время вышло, останавливаемся (состояние сохраним)")
                 break
             tries += 1
-            iid = st["queue"].pop(0)
+            entry = st["queue"].pop(0)
+            offer_url = entry["url"]
+            src_name = entry["source"]
             ok = False
             try:
-                d = item_data(sess, iid)
+                d = item_data(sess, src_name, offer_url)
                 if ONLY_PRIVATE and d.get("is_dealer"):
-                    print("  пропуск: дилер", iid)
-                    st["published"][iid] = now      # чтобы не возвращался в очередь
+                    print("  пропуск: дилер", offer_url)
+                    st["published"][offer_url] = now
                     continue
-                # пустые данные (сайт отдал заглушку) — не публикуем, вернём в очередь
                 if not d.get("title") and not d.get("price"):
-                    print("  пустые данные, вернём в очередь:", iid)
-                    st["failed"][iid] = st["failed"].get(iid, 0) + 1
-                    if st["failed"][iid] < 3:
-                        st["queue"].append(iid)
+                    print("  не машина / пустые данные, пропуск:", offer_url)
+                    st["published"][offer_url] = now
                     continue
                 cap = make_caption(sess, d)
                 ok = bool(cap) and send(sess, d, cap)
@@ -577,15 +673,16 @@ def main():
                 print("ошибка публикации:", e)
             if ok:
                 st["last_publish"] = now
-                st["published"][iid] = now
-                print("опубликовано:", iid)
+                st["published"][offer_url] = now
+                st["queue"] = interleave_by_source(st["queue"])
+                print("опубликовано:", src_name, offer_url)
                 break
-            st["failed"][iid] = st["failed"].get(iid, 0) + 1
-            if st["failed"][iid] < 2:
-                st["queue"].append(iid)
-                print("  вернём в конец очереди:", iid)
+            st["failed"][offer_url] = st["failed"].get(offer_url, 0) + 1
+            if st["failed"][offer_url] < 2:
+                st["queue"].append(entry)
+                print("  вернём в конец очереди:", offer_url)
             else:
-                print("  брошен", iid)
+                print("  брошен", offer_url)
 
     if len(st["published"]) > 50000:
         keys = list(st["published"])[-20000:]
