@@ -522,8 +522,22 @@ def main():
     st.setdefault("published", {})
     st.setdefault("urls", {})
     # старый формат (auto.am): номера без «сайт:» — выбрасываем
-    st["queue"] = [k for k in st["queue"] if ":" in str(k)]
-    st["seen"] = {k: v for k, v in st["seen"].items() if ":" in str(k)}
+    def good(k):
+        return isinstance(k, str) and k.split(":", 1)[0] in SOURCES and ":" in k
+    if not isinstance(st["queue"], list):
+        st["queue"] = []
+    if not isinstance(st["seen"], dict):
+        st["seen"] = {}
+    if not isinstance(st["published"], dict):
+        st["published"] = {}
+    if not isinstance(st["failed"], dict):
+        st["failed"] = {}
+    if not isinstance(st["urls"], dict):
+        st["urls"] = {}
+    st["queue"] = [k for k in st["queue"] if good(k)]
+    st["seen"] = {k: v for k, v in st["seen"].items() if good(k)}
+    st["failed"] = {k: v for k, v in st["failed"].items() if good(k)}
+    st["published"] = {k: v for k, v in st["published"].items() if good(k)}
     sess = requests.Session()
 
     keys, urls = get_ids(sess)
