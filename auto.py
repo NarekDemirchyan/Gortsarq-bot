@@ -11,10 +11,10 @@ CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID_AUTO", "")
 
 STATE      = "state_auto.json"
 QUEUE_MAX  = 2000
-FRESH_DAYS = 7            # объявления старше 7 суток пропускаем (по дате на странице)
-LIST_PAGES = 3            # сколько страниц списка брать с каждого сайта
+FRESH_DAYS = 7
+LIST_PAGES = 3
 TEST       = False
-ONLY_PRIVATE = True       # True — дилеров/организации пропускаем
+ONLY_PRIVATE = True
 LIMIT = 1000
 
 START      = time.time()
@@ -30,15 +30,16 @@ JINA_KEY = os.environ.get("JINA_API_KEY", "")
 BROWSER = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
-    "Accept-Language": "ru,hy;q=0.9,en;q=0.8",
+    "Accept-Language": "hy,ru;q=0.9,en;q=0.8",
 }
 IMG_HDRS = BROWSER
 
 BLOCKED = ("just a moment", "attention required", "enable javascript",
            "checking your browser", "cloudflare")
 
-# ---------- сайты-источники ----------
-# list_url(page) -> адрес страницы списка; link_re -> ссылки на объявления (группа 1 = id)
+# «Նմանատիպ / Похожие / Similar» բլոկից սկսած նկարները ուրիշ հայտարարություններինն են
+SIMILAR_RE = re.compile(r"նմանատիպ|похожи[ех]|similar", re.I)
+
 SOURCES = {
     "ivi": {
         "base": "https://ivi.am",
@@ -68,7 +69,6 @@ def is_blocked(text):
     return len(t) < 800 or any(m in t.lower() for m in BLOCKED)
 
 def get_page(sess, url):
-    """HTML страницы: сначала напрямую, потом через Jina."""
     if over(HARD_LIMIT):
         return ""
     try:
@@ -97,7 +97,6 @@ def get_page(sess, url):
     return ""
 
 def to_lines(page):
-    """HTML/markdown -> список непустых текстовых строк."""
     t = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", page)
     t = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|td|th|dt|dd|h\d|span|a|b|strong)>", "\n", t)
     t = re.sub(r"<[^>]+>", " ", t)
@@ -109,13 +108,15 @@ def to_lines(page):
             lines.append(ln)
     return lines
 
-def translate(sess, text):
+# ---------- հայերեն թարգմանություն ----------
+
+def translate(sess, text, tl="hy"):
     text = (text or "").strip()
     if not text:
         return text
     try:
         r = sess.get("https://translate.googleapis.com/translate_a/single",
-                     params={"client": "gtx", "sl": "auto", "tl": "ru",
+                     params={"client": "gtx", "sl": "auto", "tl": tl,
                              "dt": "t", "q": text[:2000]}, timeout=30)
         res = "".join(p[0] for p in r.json()[0] if p and p[0]).strip()
         if res:
@@ -124,17 +125,39 @@ def translate(sess, text):
         print("  перевод недоступен:", type(e).__name__)
     return text
 
-DEALER_WORDS = ("организаци", "сотрудничаем", "наш автосалон", "наш салон",
-                "наши менеджеры", "наш менеджер", "автосалон", "под ключ")
-DEALER_HY = ("Կազմակերպություն", "Ավտոսրահ", "Դիլեր")
-
 def has_cyr(s):
     return bool(re.search(r"[А-Яа-яЁё]", s or ""))
+
+def arm_share(s):
+    arm = len(re.findall(r"[\u0531-\u058F]", s or ""))
+    other = len(re.findall(r"[A-Za-zА-Яа-яЁё]", s or ""))
+    tot = arm + other
+    return (arm / tot) if tot else 1.0
+
+def to_hy(sess, text, long_text=False):
+    """Կարճ արժեքներ՝ թարգմանվում են, եթե կա կիրիլիցա։
+    Երկար տեքստ՝ եթե հայերենը <60% է։"""
+    text = (text or "").strip()
+    if not text:
+        return text
+    if long_text:
+        return translate(sess, text) if arm_share(text) < 0.6 else text
+    return translate(sess, text) if has_cyr(text) else text
+
+URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+|\b[\w\-]+\.(?:am|com|ru|org|net|info)\b\S*")
+
+def strip_links(s):
+    s = URL_RE.sub("", s or "")
+    return " ".join(s.split())
+
+DEALER_WORDS = ("организаци", "сотрудничаем", "наш автосалон", "наш салон",
+                "наши менеджеры", "наш менеджер", "автосалон", "под ключ",
+                "ավտոսրահ", "կազմակերպություն", "դիլեր", "մենեջեր", "մեր սրահ")
+DEALER_HY = ("Կազմակերպություն", "Ավտոսրահ", "Դիլեր")
 
 # ---------- список объявлений ----------
 
 def get_ids(sess):
-    """Список ключей 'сайт:id' и словарь ключ -> ссылка."""
     keys, urls = [], {}
     for name, src in SOURCES.items():
         found = 0
@@ -165,7 +188,6 @@ def get_ids(sess):
 # ---------- разбор объявления ----------
 
 def spec(lines, names):
-    """Значение поля: после двоеточия в той же строке или следующая строка."""
     low = [n.lower() for n in names]
     for i, ln in enumerate(lines):
         l = ln.lower()
@@ -185,15 +207,49 @@ def meta(page, prop):
         m = re.search(r'<meta[^>]+content=["\']([^"\']*)["\'][^>]+(?:property|name)=["\']%s["\']' % prop, page, re.I)
     return htmllib.unescape(m.group(1)).strip() if m else ""
 
+def photo_key(u):
+    key = u.rsplit("/", 1)[-1].lower()
+    return re.sub(r"^(\d+x\d+_|m-|s-)", "", key)
+
 def collect_photos(page, src):
+    """Միայն տվյալ հայտարարության նկարները (առանց «Նմանատիպ» բլոկի)։"""
+    rx = src["photo_re"]
+    ms = list(rx.finditer(page))
+    if not ms:
+        return []
+
+    # 1) կտրում ենք «նմանատիպ հայտարարություններ» բլոկից
+    cut_at = len(page)
+    sm = SIMILAR_RE.search(page, ms[0].end())
+    if sm:
+        cut_at = sm.start()
+    in_main = [m.group(0) for m in ms if m.start() < cut_at]
+
+    # 2) նույն թղթապանակի նկարներ (og:image-ի կամ առաջին նկարի հետ)
+    base_dir = None
+    og = meta(page, "og:image")
+    mo = rx.search(og) if og else None
+    if mo:
+        base_dir = mo.group(0).rsplit("/", 1)[0]
+    elif in_main:
+        base_dir = in_main[0].rsplit("/", 1)[0]
+
+    cands = in_main
+    if base_dir:
+        same = [u for u in in_main if u.rsplit("/", 1)[0] == base_dir]
+        if same:
+            cands = same
+        elif not in_main:
+            cands = [m.group(0) for m in ms if m.group(0).rsplit("/", 1)[0] == base_dir]
+    if not cands:
+        cands = [ms[0].group(0)]
+
     out, seen = [], set()
-    for m in src["photo_re"].finditer(page):
-        u = m.group(0)
-        key = u.rsplit("/", 1)[-1].lower()
-        key = re.sub(r"^(\d+x\d+_|m-|s-)", "", key)
-        if key in seen:
+    for u in cands:
+        k = photo_key(u)
+        if k in seen:
             continue
-        seen.add(key)
+        seen.add(k)
         out.append(u)
     return out[:10]
 
@@ -211,7 +267,10 @@ def item_data(sess, key, url):
     if not title:
         m = re.search(r"(?is)<title>(.*?)</title>", page) or re.search(r"^Title:\s*(.+)$", page, re.M)
         title = htmllib.unescape(m.group(1)).strip() if m else ""
-    title = re.split(r"\s+[|\-–]\s+(?:IVI|Gortsarq|Igma|ivi|gortsarq|igma)", title)[0].strip()
+    # հանում ենք կայքի անունը վերնագրից («— Igma.am» և այլն)
+    title = re.split(r"\s+[|\-–—]\s+(?:IVI|Gortsarq|Igma)", title, flags=re.I)[0]
+    title = re.sub(r"\s*[|\-–—]?\s*(?:IVI|Gortsarq|Igma)(?:\.am)?\s*$", "", title, flags=re.I)
+    title = strip_links(title).strip(" -–—|")
 
     usd = re.search(r"(\d[\d\s,.]*?)\s*\$", text)
     amd = re.search(r"(\d[\d\s,.]*?)\s*(?:֏|դր|AMD)", text)
@@ -244,7 +303,6 @@ def item_data(sess, key, url):
     place = L("Местоположение", "Расположение", "Регион", "Տեղ", "Տեղադրություն",
               "Գտնվելու վայր", "Location", "Район")
 
-    # описание
     desc = ""
     for head in ("Описание", "Նկարագրություն", "Description", "Дополнительно"):
         for i, ln in enumerate(lines):
@@ -278,24 +336,34 @@ def item_data(sess, key, url):
 
     photos = collect_photos(page, src)
 
-    # дилер / организация
+    # дилер / организация (проверяем по оригинальному тексту)
     is_dealer = any(w in text for w in DEALER_HY)
     if name == "gortsarq" and re.search(r"company_id=\d+", page) and "Мой магазин" in text:
         is_dealer = True
-    if desc and not has_cyr(desc):
-        desc = translate(sess, desc)
-    if any(w in desc.lower() for w in DEALER_WORDS):
+    if any(w in (desc or "").lower() for w in DEALER_WORDS):
         is_dealer = True
 
     print(f"  {key}: фото {len(photos)}, цена «{price}», тел {phone or '—'}, "
           f"дата {date_str or '—'}, продавец {'дилер' if is_dealer else 'частный'}")
 
-    return {"title": title, "price": price, "desc": desc, "phone": phone,
+    return {"title": title, "title_raw": title, "price": price,
+            "desc": strip_links(desc), "phone": phone,
             "photos": photos, "is_dealer": is_dealer, "mileage": mileage,
-            "body": body, "fuel": fuel, "gear": gear, "wheel": wheel,
-            "color": color, "drive": drive, "year": year, "state": state,
-            "modif": modif, "salon": salon, "date_str": date_str,
-            "place": place, "options": options, "url": url, "site": name}
+            "body": body, "body_raw": body, "fuel": fuel, "gear": gear,
+            "wheel": wheel, "color": color, "drive": drive, "year": year,
+            "state": state, "modif": modif, "salon": salon,
+            "date_str": date_str, "place": place, "place_raw": place,
+            "options": strip_links(options), "url": url, "site": name}
+
+def to_armenian(sess, d):
+    """Բոլոր տեքստային դաշտերը՝ հայերեն։"""
+    for k in ("title", "mileage", "body", "fuel", "gear", "wheel", "color",
+              "drive", "year", "state", "modif", "salon", "place"):
+        if d.get(k):
+            d[k] = to_hy(sess, d[k])
+    for k in ("options", "desc"):
+        if d.get(k):
+            d[k] = to_hy(sess, d[k], long_text=True)
 
 def too_old(date_str):
     if not date_str:
@@ -308,11 +376,11 @@ def too_old(date_str):
 
 TWO_WORD_BRANDS = {"land rover", "range rover", "mercedes benz", "alfa romeo",
                    "great wall", "rolls royce", "aston martin", "lynk co"}
-SKIP_WORDS = {"продажа", "продам", "продаётся", "продается"}
+SKIP_WORDS = {"продажа", "продам", "продаётся", "продается", "վաճառք", "վաճառվում"}
 
 def hashtags(d):
     out = []
-    title = d.get("title") or ""
+    title = d.get("title_raw") or d.get("title") or ""
     words = [w for w in re.split(r"[\s,]+", title) if w and w[0].isalnum()]
     while words and words[0].lower() in SKIP_WORDS:
         words.pop(0)
@@ -320,28 +388,32 @@ def hashtags(d):
         bw = [words[0]]
         if len(words) > 1 and (words[0] + " " + words[1]).lower() in TWO_WORD_BRANDS:
             bw.append(words[1])
-        brand = "".join(re.sub(r"[^0-9A-Za-zА-Яа-яЁё]", "", w) for w in bw)
+        brand = "".join(re.sub(r"[^0-9A-Za-z\u0531-\u058FА-Яа-яЁё]", "", w) for w in bw)
         if len(brand) > 1:
             out.append("#" + brand)
-    body = (d.get("body") or "").lower()
-    for key, tag in (("внедорожник", "#внедорожник"), ("suv", "#внедорожник"),
-                     ("седан", "#седан"), ("sedan", "#седан"),
-                     ("хетчбэк", "#хетчбэк"), ("hatchback", "#хетчбэк"),
-                     ("универсал", "#универсал"), ("купе", "#купе"),
-                     ("кабриолет", "#кабриолет"), ("пикап", "#пикап"),
-                     ("минивэн", "#минивэн")):
+    body = (d.get("body_raw") or d.get("body") or "").lower()
+    for key, tag in (("внедорожник", "#ջիպ"), ("suv", "#ջիպ"), ("ջիպ", "#ջիպ"),
+                     ("кроссовер", "#քրոսովեր"), ("քրոսովեր", "#քրոսովեր"),
+                     ("седан", "#սեդան"), ("sedan", "#սեդան"), ("սեդան", "#սեդան"),
+                     ("хетчбэк", "#հետչբեք"), ("hatchback", "#հետչբեք"), ("հետչբեք", "#հետչբեք"),
+                     ("универсал", "#ունիվերսալ"), ("ունիվերսալ", "#ունիվերսալ"),
+                     ("купе", "#կուպե"), ("կուպե", "#կուպե"),
+                     ("кабриолет", "#կաբրիոլետ"), ("կաբրիոլետ", "#կաբրիոլետ"),
+                     ("пикап", "#պիկապ"), ("պիկապ", "#պիկապ"),
+                     ("минивэн", "#մինիվեն"), ("մինիվեն", "#մինիվեն")):
         if key in body:
             out.append(tag)
             break
-    where = (d.get("place") or "") + " " + (d.get("title") or "")
-    for city, tag in (("Ереван", "#ереван"), ("Երևան", "#ереван"), ("Yerevan", "#ереван"),
-                      ("Гюмри", "#гюмри"), ("Ванадзор", "#ванадзор"),
-                      ("Абовян", "#абовян")):
+    where = (d.get("place_raw") or "") + " " + (d.get("title_raw") or "")
+    for city, tag in (("Ереван", "#երևան"), ("Երևան", "#երևան"), ("Yerevan", "#երևան"),
+                      ("Гюмри", "#գյումրի"), ("Գյումրի", "#գյումրի"),
+                      ("Ванадзор", "#վանաձոր"), ("Վանաձոր", "#վանաձոր"),
+                      ("Абовян", "#աբովյան"), ("Աբովյան", "#աբովյան")):
         if city in where:
             out.append(tag)
             break
     if len(out) < 2:
-        out.append("#автомобиль")
+        out.append("#ավտոմեքենա")
     return " ".join(out[:3])
 
 def cut(text, n):
@@ -363,21 +435,21 @@ def make_caption(sess, d):
         head.append("💰 " + d["price"])
 
     spec_l = []
-    for label, key in (("Год", "year"), ("Пробег", "mileage"), ("Кузов", "body"),
-                       ("Двигатель", "fuel"), ("Коробка", "gear"),
-                       ("Привод", "drive"), ("Руль", "wheel"), ("Цвет", "color"),
-                       ("Состояние", "state"), ("Модификация", "modif"),
-                       ("Салон", "salon")):
+    for label, key in (("Տարեթիվ", "year"), ("Վազք", "mileage"), ("Թափք", "body"),
+                       ("Շարժիչ", "fuel"), ("Փոխանցման տուփ", "gear"),
+                       ("Քարշակ", "drive"), ("Ղեկ", "wheel"), ("Գույն", "color"),
+                       ("Վիճակ", "state"), ("Մոդիֆիկացիա", "modif"),
+                       ("Սրահ", "salon")):
         if d.get(key):
             spec_l.append(f"• {label}: {d[key]}")
     if spec_l:
-        head.append("📊 Характеристики\n" + "\n".join(spec_l))
+        head.append("📊 Բնութագրեր\n" + "\n".join(spec_l))
 
     mid = []
     if d.get("place"):
         mid.append("📍 " + d["place"])
     if d.get("date_str"):
-        mid.append("🗓 Размещено: " + d["date_str"])
+        mid.append("🗓 Տեղադրված է՝ " + d["date_str"])
 
     tail = []
     if d["phone"]:
@@ -388,10 +460,8 @@ def make_caption(sess, d):
 
     options = d.get("options") or ""
     desc = d["desc"]
-    if desc and not has_cyr(desc):
-        desc = translate(sess, desc)
 
-    OPT_H, DESC_H = "⚙️ Опции\n", "📝 Дополнительно\n"
+    OPT_H, DESC_H = "⚙️ Օպցիաներ\n", "📝 Լրացուցիչ\n"
     budget = LIMIT - len(join(head + mid + tail)) - 4
 
     opt_txt = ""
@@ -463,7 +533,8 @@ def send_url(sess, urls, caption):
                             "caption": caption}, timeout=60)
     else:
         r = sess.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                      data={"chat_id": CHAT_ID, "text": caption}, timeout=40)
+                      data={"chat_id": CHAT_ID, "text": caption,
+                            "disable_web_page_preview": True}, timeout=40)
     print("telegram (ссылки):", r.status_code, r.text[:200])
     return r.ok
 
@@ -521,7 +592,6 @@ def main():
     st.setdefault("failed", {})
     st.setdefault("published", {})
     st.setdefault("urls", {})
-    # старый формат (auto.am): номера без «сайт:» — выбрасываем
     def good(k):
         return isinstance(k, str) and k.split(":", 1)[0] in SOURCES and ":" in k
     if not isinstance(st["queue"], list):
@@ -547,6 +617,7 @@ def main():
     if TEST:
         if keys:
             d = item_data(sess, keys[0], urls[keys[0]])
+            to_armenian(sess, d)
             send(sess, d, make_caption(sess, d))
         return
 
@@ -566,7 +637,6 @@ def main():
         keep = list(st["urls"])[-5000:]
         st["urls"] = {k: st["urls"][k] for k in keep}
 
-    # чередуем сайты, чтобы один не заглушал остальные
     by_site = {}
     for k in fresh:
         by_site.setdefault(k.split(":", 1)[0], []).append(k)
@@ -610,6 +680,7 @@ def main():
                 if st["failed"][key] < 3:
                     st["queue"].append(key)
                 continue
+            to_armenian(sess, d)
             cap = make_caption(sess, d)
             ok = bool(cap) and send(sess, d, cap)
         except Exception as e:
