@@ -1,3 +1,6 @@
+Ստորև ամբողջական և մաքուր `auto.py` կոդն է՝ 3 կայքերով (`ivi.am`, `gortsarq.am`, `igma.am`), հերթագայությամբ (`1 -> 2 -> 3 -> 1...`), միայն ավտոմեքենաների ֆիլտրով, առանց հղումների և նկարի ձևաչափով։
+
+```python
 # -*- coding: utf-8 -*-
 import os, re, sys, json, time, requests
 
@@ -691,3 +694,5 @@ def main():
     save(st)
 
 main()
+
+```
