@@ -155,11 +155,32 @@ def get_offers(sess):
         time.sleep(1)
     return offers
 
+def guess_source(url_or_id):
+    s = str(url_or_id or "").lower()
+    for src in SOURCES:
+        if src["name"] in s:
+            return src["name"]
+    return SOURCES[0]["name"]
+
+def normalize_queue(queue):
+    norm = []
+    for item in queue or []:
+        if isinstance(item, dict) and item.get("url"):
+            norm.append({
+                "source": item.get("source") or guess_source(item["url"]),
+                "url": item["url"],
+            })
+        elif isinstance(item, str) and item.strip().startswith("http"):
+            u = item.strip()
+            norm.append({"source": guess_source(u), "url": u})
+    return norm
+
 def interleave_by_source(items):
     """Հերթագայում է հայտարարությունները՝ կայք 1, կայք 2, կայք 3, կայք 1..."""
+    norm_items = normalize_queue(items)
     buckets = {src["name"]: [] for src in SOURCES}
     order = [src["name"] for src in SOURCES]
-    for item in items:
+    for item in norm_items:
         s = item["source"]
         buckets.setdefault(s, []).append(item)
         if s not in order:
@@ -273,9 +294,6 @@ def item_data(sess, source_name, offer_url):
             phone = f"{phone[:4]} {phone[4:6]} {phone[6:]}"
 
     desc = translate_ru(sess, md[:900].strip())
-
-    # Դիլերի ստուգումը կիրառվում է միայն այն դեպքում, երբ տեքստում կան դիլերային նշաններ/բառեր․
-    # եթե կայքը չի տարանջատում (խառը է), մնում է False
     is_dealer = any(w in desc.lower() or w in md.lower() for w in DEALER_WORDS)
     photos = collect_photos(md)
 
@@ -432,7 +450,7 @@ def save(st):
 def main():
     st = load()
     st.setdefault("seen", {})
-    st.setdefault("queue", [])
+    st["queue"] = normalize_queue(st.get("queue"))
     st.setdefault("failed", {})
     st.setdefault("published", {})
     st.setdefault("last_publish", 0)
