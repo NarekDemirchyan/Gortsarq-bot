@@ -28,6 +28,7 @@ def over(limit):
     return time.time() - START > limit
 
 JINA = "https://r.jina.ai/"
+JINA_KEY = os.environ.get("JINA_API_KEY", "")
 BASE = "https://auto.am"
 SITEMAPS = [f"{BASE}/sitemaps/offers-{i}.xml" for i in range(1, 11)]
 HDRS = {"User-Agent": "curl/8.5.0"}
@@ -56,6 +57,8 @@ def jina(sess, url, extra=None):
     h = dict(HDRS)
     if extra:
         h.update(extra)
+    if JINA_KEY:
+        h["Authorization"] = "Bearer " + JINA_KEY
     for attempt in range(3):
         if over(HARD_LIMIT):
             print("  время вышло, jina пропущен")
@@ -65,6 +68,9 @@ def jina(sess, url, extra=None):
             if r.status_code == 200 and not is_blocked(r.text):
                 return r.text
             print(f"  jina {r.status_code} / защита, попытка {attempt + 1}")
+            if r.status_code == 401:
+                print("  jina требует ключ (JINA_API_KEY), повторы бесполезны")
+                return ""
         except Exception as e:
             print(f"  jina ошибка: {type(e).__name__}: {e}")
         time.sleep(5 * (attempt + 1))
@@ -75,6 +81,7 @@ def fetch_sitemap(sess, url):
         r = sess.get(url, headers=HDRS, timeout=60)
         if r.status_code == 200 and "<urlset" in r.text:
             return r.text
+        print(f"  sitemap напрямую: код {r.status_code}, {len(r.text)} байт")
     except Exception as e:
         print("  sitemap ошибка:", type(e).__name__)
     return jina(sess, url)
