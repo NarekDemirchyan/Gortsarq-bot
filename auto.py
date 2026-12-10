@@ -194,6 +194,9 @@ def clean_title(t):
     t = htmllib.unescape(t or "")
     if "::" in t:                                   # «GORTSARQ :: Транспорт :: ... :: Название»
         t = t.split("::")[-1]
+    if "›" in t or "»" in t:                        # «Название - Տրանսպորտ › Ավտոմեքենաներ › …»
+        t = re.split(r"\s+[-–—]\s+(?=[^›»]*[›»])", t)[0]
+    t = re.sub(r"^([A-Za-z]+),\s+", r"\1 ", t)         # «Nissan, Altima» -> «Nissan Altima»
     t = re.sub(r"\s*[|\-–—]\s*(?:IVI|Gortsarq|Igma)(?:\.am)?\s*$", "", t, flags=re.I)
     t = re.sub(r"^\s*(?:IVI|Gortsarq|Igma)(?:\.am)?\s*[|\-–—:]+\s*", "", t, flags=re.I)
     t = re.sub(r"^(Շատ շտապ վաճառվում է|Շտապ վաճառվում է|Վաճառվում է|Վաճառվւմ է|Продажа|Продаётся|Продается)[։:.\s]+",
@@ -694,8 +697,6 @@ def make_caption(sess, d):
     tail = []
     if d["phone"]:
         tail.append("📞 " + d["phone"])
-    else:
-        tail.append("🔗 " + d["url"])          # номера нет — даём ссылку на объявление
     tags = hashtags(d)
     if tags:
         tail.append(tags)
@@ -817,6 +818,26 @@ def send(sess, d, caption):
     print("  снимки не скачались, пробуем ссылками")
     return send_url(sess, d["photos"][:10], caption)
 
+BOOST_URL = "https://t.me/boost/avtorynok_arm"
+
+def send_buttons(sess, d):
+    """Если у объявления нет телефона: отдельное сообщение с двумя кнопками
+    (на объявление и «поддержать группу»). Ошибка здесь не отменяет уже опубликованную карточку."""
+    kb = {"inline_keyboard": [
+        [{"text": "Կապվել", "url": d["url"]}],
+        [{"text": "☺️ Աջակցել խմբին", "url": BOOST_URL}],
+    ]}
+    try:
+        r = sess.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                      data={"chat_id": CHAT_ID, "text": "Կապ վաճառողի հետ",
+                            "reply_markup": json.dumps(kb, ensure_ascii=False),
+                            "disable_web_page_preview": True}, timeout=40)
+        print("telegram кнопки:", r.status_code, r.text[:150])
+        return r.ok
+    except Exception as e:
+        print("telegram кнопки: ошибка", type(e).__name__)
+        return False
+
 # ---------------------------------------------------------------- состояние
 
 def load():
@@ -924,9 +945,13 @@ def main():
                 cap = make_caption(sess, d)
                 if DRY_RUN:
                     print("---- DRY_RUN ----\n" + cap + "\n-----------------")
+                    if not d.get("phone"):
+                        print("(без телефона: после карточки будут кнопки «Կապվել» и «Աջակցել խմբին»)")
                     ok = True
                 else:
                     ok = bool(cap) and send(sess, d, cap)
+                    if ok and not d.get("phone"):
+                        send_buttons(sess, d)
             except Exception as e:
                 print("ошибка публикации:", type(e).__name__, e)
             if ok:
