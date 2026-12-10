@@ -12,11 +12,11 @@ TOKEN   = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID_AUTO", "")
 
 STATE          = "state_auto.json"
-QUEUE_MAX      = 300      # максимум в очереди одного сайта
-FRESH_DAYS     = 7        # если на странице есть дата и она старше — пропускаем
-LIST_PAGES     = 3        # сколько страниц списка читаем на каждом сайте
-FIRST_RUN_TAKE = 8        # при первом запуске сайта берём только N самых новых
-TRIES_PER_SITE = 15       # сколько объявлений пробуем на одном сайте за запуск
+QUEUE_MAX      = 4000     # потолок: всего объявлений в очередях всех сайтов
+FRESH_DAYS     = 60       # берём объявления за последние 60 дней (по дате на странице)
+LIST_PAGES     = 15       # до скольки страниц списка читаем на каждом сайте (остановка раньше, если страницы кончились)
+TRIES_PER_SITE = 30       # сколько объявлений пробуем на одном сайте за запуск (старые/дилеры пропускаются)
+RESET_TOKEN    = "reset-2026-12-10"   # смена этой строки = один раз обнулить память (все ID) и собрать заново
 ONLY_PRIVATE   = True
 DRY_RUN        = os.environ.get("DRY_RUN") == "1"   # DRY_RUN=1 — только печатаем, не отправляем
 LIMIT          = 1000     # лимит подписи (у Telegram 1024), с запасом
@@ -832,6 +832,9 @@ def save(st):
 
 def main():
     st = load()
+    if st.get("reset_token") != RESET_TOKEN:
+        print("СБРОС: ID, очереди и история обнулены, собираем заново за", FRESH_DAYS, "дней")
+        st = {"reset_token": RESET_TOKEN}
     good = lambda k: isinstance(k, str) and k.split(":", 1)[0] in SOURCES and ":" in k
     for f in ("seen", "failed", "published", "init", "queues"):
         if not isinstance(st.get(f), dict):
@@ -858,22 +861,25 @@ def main():
         q = st["queues"].setdefault(name, [])
         queued = {e.split("|", 1)[0] for e in q}
         if not st["init"].get(name):
+            # items уже от новых к старым: сначала публикуются самые свежие
             for key, url in items:
                 st["seen"][key] = today
-            for key, url in reversed(items[:FIRST_RUN_TAKE]):     # самые новые, старые вперёд
-                q.append(f"{key}|{url}")
+            q[:] = [f"{key}|{url}" for key, url in items] + q
             st["init"][name] = True
-            print(f"{name}: первый запуск, в очередь {min(len(items), FIRST_RUN_TAKE)}")
+            print(f"{name}: сбор с нуля, в очереди {len(q)} (даты проверим при публикации)")
         else:
             new = [(k, u) for k, u in items if k not in st["seen"]]
             for k, u in new:
                 st["seen"][k] = today
-            for k, u in sorted(new, key=lambda x: int(x[0].split(":", 1)[1])):
-                if k not in queued:
-                    q.append(f"{k}|{u}")
+            fresh = [f"{k}|{u}" for k, u in sorted(new, key=lambda x: int(x[0].split(":", 1)[1]), reverse=True)
+                     if k not in queued]
+            q[0:0] = fresh                      # новые объявления идут в начало очереди
             print(f"{name}: новых {len(new)}")
-        while len(q) > QUEUE_MAX:
-            q.pop(0)
+
+    # потолок очередей: лишнее (самые старые, в конце) обрезаем у самой длинной очереди
+    while sum(len(v) for v in st["queues"].values()) > QUEUE_MAX:
+        longest = max(st["queues"], key=lambda n: len(st["queues"][n]))
+        st["queues"][longest].pop()
 
     if len(st["seen"]) > 30000:
         keep = list(st["seen"])[-30000:]
