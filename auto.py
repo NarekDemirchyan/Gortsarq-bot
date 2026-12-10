@@ -77,8 +77,9 @@ def is_challenge(t):
     """Страница-заглушка защиты. Смотрим только начало и только явные фразы:
     слово «cloudflare» есть почти на любом сайте (скрипты), по нему блокировать нельзя."""
     low = (t or "")[:6000].lower()
-    return any(m in low for m in ("just a moment", "attention required",
-                                  "checking your browser", "enable javascript and cookies"))
+    return any(m in low for m in ("just a moment", "just a second", "attention required",
+                                  "checking your browser", "enable javascript and cookies",
+                                  "ընդամենը մի վայրկյան", "один момент", "подождите"))
 
 def get_page(sess, url):
     if over(HARD_LIMIT):
@@ -145,16 +146,22 @@ def translate(sess, text, tl="hy"):
     if ck in _TR:
         return _TR[ck]
     res_text = text
-    try:
-        r = sess.get("https://translate.googleapis.com/translate_a/single",
-                     params={"client": "gtx", "sl": "auto", "tl": tl,
-                             "dt": "t", "q": text[:2000]}, timeout=30)
-        res = "".join(p[0] for p in r.json()[0] if p and p[0]).strip()
-        if res:
-            res_text = res
-    except Exception as e:
-        print("  перевод недоступен:", type(e).__name__)
-    _TR[ck] = res_text
+    for attempt in range(3):
+        if over(HARD_LIMIT):
+            break
+        try:
+            r = sess.get("https://translate.googleapis.com/translate_a/single",
+                         params={"client": "gtx", "sl": "auto", "tl": tl,
+                                 "dt": "t", "q": text[:2000]}, timeout=30)
+            res = "".join(p[0] for p in r.json()[0] if p and p[0]).strip()
+            if res:
+                res_text = res
+                break
+        except Exception as e:
+            print("  перевод: сбой", type(e).__name__, "попытка", attempt + 1)
+        time.sleep(1.5 * (attempt + 1))
+    if res_text != text:
+        _TR[ck] = res_text            # неудачи не запоминаем
     return res_text
 
 def has_cyr(s):
@@ -181,6 +188,19 @@ def strip_links(s):
     s = URL_RE.sub("", s or "")
     return " ".join(s.split())
 
+SITE_WORDS = {"gortsarq", "igma", "ivi", "igma.am", "ivi.am", "gortsarq.am"}
+
+def clean_title(t):
+    t = htmllib.unescape(t or "")
+    if "::" in t:                                   # «GORTSARQ :: Транспорт :: ... :: Название»
+        t = t.split("::")[-1]
+    t = re.sub(r"\s*[|\-–—]\s*(?:IVI|Gortsarq|Igma)(?:\.am)?\s*$", "", t, flags=re.I)
+    t = re.sub(r"^\s*(?:IVI|Gortsarq|Igma)(?:\.am)?\s*[|\-–—:]+\s*", "", t, flags=re.I)
+    t = re.sub(r"^(Շատ շտապ վաճառվում է|Շտապ վաճառվում է|Վաճառվում է|Վաճառվւմ է|Продажа|Продаётся|Продается)[։:.\s]+",
+               "", t, flags=re.I)
+    t = re.sub(r"\s+(վաճառք|վաճառվում է)\s*$", "", t, flags=re.I)
+    return strip_links(t).strip(" -–—|։:.")
+
 # ---------------------------------------------------------------- дилеры
 
 # слова в названии/описании, которые выдают организацию
@@ -194,15 +214,25 @@ DEALER_BADGES = {"կազմակերպություն", "ավտոսրահ", "դիլ
 DEALER_NAME_WORDS = ("cars", "motors", "motor", "auto", "avto", "salon", "group", "llc",
                      "ավտո", "սպը", "ավտոսրահ", "ավտոսալոն", "ооо", "автосалон", "автодом")
 
-def dealer_reason(name, lines, title, desc, seller, is_business):
+SELLER_MAX_ADS = 4          # у частного продавца обычно мало объявлений
+DEALER_BIO_WORDS = ("առք և վաճառք", "առք ու վաճառք", "ծառայությունը", "ծառայություններ",
+                    "ավտոսրահ", "ավտովաճառք", "ընկերություն", "կազմակերպություն",
+                    "դիլեր", "սրահ", "գովազդ", "услуги", "компания", "автосалон")
+
+def dealer_reason(name, lines, title, desc, seller, is_business, seller_ads=None, seller_bio=""):
     for ln in lines[:250]:
         if ln.lower() in DEALER_BADGES:
             return f"метка «{ln}»"
         if name == "gortsarq" and ln == "Мой магазин":
             return "метка «Мой магазин»"
+    if seller_ads is not None and seller_ads > SELLER_MAX_ADS:
+        return f"у продавца {seller_ads} объявлений"
     sl = (seller or "").lower()
     if sl and any(w in sl for w in DEALER_NAME_WORDS):
         return f"имя продавца «{seller}»"
+    bio = (seller_bio or "").lower()
+    if bio and any(w in bio for w in DEALER_BIO_WORDS):
+        return "описание продавца похоже на организацию"
     if is_business:
         return "бизнес-страница продавца"
     txt = ((title or "") + " " + (desc or "")).lower()
@@ -261,7 +291,11 @@ def spec(lines, names):
     return ""
 
 LABELS = {
-    "mileage": ("Пробег", "Վազք", "Mileage"),
+    "brand":   ("Марка (Бренд)", "Марка", "Մակնիշ", "Brand"),
+    "customs": ("Статус растаможки", "Растаможен", "Մաքսազերծված է", "Մաքսազերծված", "Customs"),
+    "owners":  ("Количество владельцев", "Սեփականատերերի քանակ", "Սեփականատերերի թիվը"),
+    "extras":  ("Дополнительно", "Լրացուցիչ"),
+    "mileage": ("Пробег (км или мили)", "Пробег (км)", "Пробег", "Վազք", "Mileage"),
     "body":    ("Тип кузова", "Кузов", "Թափք", "Body type", "Body", "Տիպ"),
     "fuel":    ("Двигатель", "Тип двигателя", "Շարժիչ", "Շարժիչի տեսակ", "Engine type", "Engine"),
     "gear":    ("Коробка передач", "Коробка", "Փոխանցման տուփ", "Gearbox", "Transmission"),
@@ -269,7 +303,7 @@ LABELS = {
     "color":   ("Цвет", "Գույն", "Colour", "Color", "Արտաքին գույն"),
     "drive":   ("Привод", "Ձգում", "Քարշակ", "Drive"),
     "year":    ("Год выпуска", "Տարեթիվ", "Թողարկման տարեթիվ", "Year", "Year of release"),
-    "state":   ("Состояние", "Վիճակ", "Condition"),
+    "state":   ("Состояние транспорта", "Состояние", "Վիճակ", "Condition"),
     "modif":   ("Модификация", "Modification"),
     "salon":   ("Салон", "Սրահ", "Interior"),
     "options": ("Опции", "Օպցիաներ", "Options"),
@@ -335,27 +369,45 @@ def fmt_num(s):
 NUM = r"(?<![\d.,])(\d{1,3}(?:[ ,]\d{3})+|\d+)(?:[.,]\d{1,2})?"
 
 def find_money(lines):
-    """Цена по строкам (не по всему тексту — иначе склеиваются соседние числа).
-    Отсекаем курсы валют из шапки: слишком маленькие суммы не берём."""
-    usd = amd = eur = ""
-    for ln in lines[:150]:
-        if not usd:
-            m = re.search(NUM + r"\s*\$", ln)
-            if m and int(re.sub(r"\D", "", m.group(1)) or 0) >= 300:
-                usd = fmt_num(m.group(1)) + " $"
-        if not amd:
-            m = re.search(NUM + r"\s*(?:֏|դր|AMD)", ln)
-            if m and int(re.sub(r"\D", "", m.group(1)) or 0) >= 50000:
-                amd = fmt_num(m.group(1)) + " ֏"
-        if not eur:
-            m = re.search(NUM + r"\s*€", ln)
-            if m and int(re.sub(r"\D", "", m.group(1)) or 0) >= 300:
-                eur = fmt_num(m.group(1)) + " €"
-        if usd and amd:
+    """Цена. Число и знак валюты на сайтах бывают в соседних строках («18 000» / «$»)
+    или знак стоит перед числом («$14,000.00») — склеиваем и разбираем по строкам.
+    Слишком маленькие суммы (курс валют в шапке) не берём."""
+    TOK = r"\d{1,3}(?:[ ,]\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?"
+    CURS = r"\$|֏|€|դր\.?|AMD|USD|EUR"
+    merged, i, n = [], 0, len(lines[:200])
+    while i < n:
+        a = lines[i].strip()
+        b = lines[i + 1].strip() if i + 1 < n else ""
+        if re.fullmatch(TOK, a) and re.fullmatch(CURS, b, re.I):
+            merged.append(a + " " + b); i += 2; continue
+        if re.fullmatch(CURS, a, re.I) and re.fullmatch(TOK, b):
+            merged.append(a + " " + b); i += 2; continue
+        merged.append(a); i += 1
+
+    def norm(c):
+        c = c.lower().rstrip(".")
+        return {"$": "$", "usd": "$", "֏": "֏", "դր": "֏", "amd": "֏", "€": "€", "eur": "€"}.get(c, "")
+
+    MIN = {"$": 300, "֏": 50000, "€": 300}
+    out = {}
+
+    def add(cur, num):
+        if not cur or cur in out:
+            return
+        digits = re.sub(r"\D", "", re.sub(r"[.,]\d{1,2}$", "", num.strip()))
+        if digits and int(digits) >= MIN.get(cur, 0):      # курс «1 $ = 385 ֏» из шапки не берём
+            out[cur] = f"{int(digits):,}".replace(",", " ") + " " + cur
+
+    for ln in merged:
+        for m in re.finditer(r"(?<![\d.,])(" + TOK + r")\s*(" + CURS + r")", ln, re.I):
+            add(norm(m.group(2)), m.group(1))
+        for m in re.finditer(r"(" + CURS + r")\s*(" + TOK + r")(?![\d])", ln, re.I):
+            add(norm(m.group(1)), m.group(2))
+        if "$" in out and "֏" in out:
             break
-    parts = [x for x in (usd, amd) if x]
-    if not parts and eur:
-        parts = [eur]
+    parts = [out[c] for c in ("$", "֏") if c in out]
+    if not parts and "€" in out:
+        parts = [out["€"]]
     return " · ".join(parts)
 
 def find_phone(region_html, region_text):
@@ -386,6 +438,70 @@ def parse_dates(text):
             pass
     return out
 
+STOP_STARTS = ("продавец", "похож", "seller", "վաճառող", "նմանատիպ", "телефон", "show phone",
+               "զանգել", "позвонить", "call", "поделиться", "կիսվել", "share", "բողոքել",
+               "пожаловаться", "տեղադրված է", "թարմացվել", "рекламный блок", "դեռ կարծիք",
+               "օգտատիրոջ մասին", "дата регистрации", "գրանցման ամսաթիվ", "другие объявления",
+               "объявления продавца")
+
+def is_stop(ln):
+    low = ln.lower().strip()
+    return low.startswith(STOP_STARTS) or bool(re.match(r"^\d+\s+(հայտարարություն|объявлен)", low))
+
+def find_desc(lines):
+    for head in ("описание", "նկարագրություն", "description"):
+        for i, ln in enumerate(lines):
+            if ln.lower().strip().rstrip(":") == head:
+                chunk = []
+                for nx in lines[i + 1:i + 25]:
+                    if is_stop(nx):
+                        break
+                    if nx.lower().rstrip(":") in ALL_LABELS:
+                        continue
+                    chunk.append(nx)
+                txt = " ".join(chunk).strip()
+                txt = re.split(r"Տեղադրված է\s*\d", txt)[0].strip()
+                if len(txt) > 10:
+                    return txt[:900]
+    return ""
+
+def block_after(lines, heads, maxn=8):
+    """Список значений под заголовком (например «Дополнительно» на gortsarq)."""
+    hs = {h.lower() for h in heads}
+    for i, ln in enumerate(lines):
+        if ln.lower().strip().rstrip(":") in hs:
+            out = []
+            for nx in lines[i + 1:i + 1 + maxn]:
+                if is_stop(nx) or nx.lower().rstrip(":") in ALL_LABELS:
+                    break
+                if re.fullmatch(r"[\d\s.,$֏€]+", nx):
+                    break
+                out.append(nx)
+            return ", ".join(out)
+    return ""
+
+def find_seller(name, lines):
+    """(имя продавца, число его объявлений, описание продавца)."""
+    for j, ln in enumerate(lines):
+        m = re.match(r"^(\d+)\s+(?:հայտարարություն|объявлен)", ln, re.I)
+        if m and j > 0:
+            prev = lines[j - 1]
+            if prev.lower().startswith("рекламный"):
+                prev = ""
+            bio = []
+            for nx in lines[j + 1:j + 6]:
+                low = nx.lower()
+                if low.startswith(("դեռ կարծիք", "օգտատիրոջ մասին")):
+                    continue
+                if low.startswith(("նմանատիպ", "похож", "similar")):
+                    break
+                bio.append(nx)
+            return prev, int(m.group(1)), " ".join(bio)[:300]
+    for j, ln in enumerate(lines):
+        if re.match(r"(?i)^(дата регистрации|գրանցման ամսաթիվ)", ln) and j > 0:
+            return lines[j - 1], None, ""
+    return "", None, ""
+
 def item_data(sess, key, url):
     name = key.split(":", 1)[0]
     src = SOURCES[name]
@@ -404,9 +520,10 @@ def item_data(sess, key, url):
     if not title:
         m = re.search(r"(?is)<title>(.*?)</title>", page) or re.search(r"^Title:\s*(.+)$", page, re.M)
         title = htmllib.unescape(m.group(1)).strip() if m else ""
-    title = re.split(r"\s+[|\-–—]\s+(?:IVI|Gortsarq|Igma)", title, flags=re.I)[0]
-    title = re.sub(r"\s*[|\-–—]?\s*(?:IVI|Gortsarq|Igma)(?:\.am)?\s*$", "", title, flags=re.I)
-    title = strip_links(title).strip(" -–—|")
+    title = clean_title(title)
+    if not title or title.lower() in SITE_WORDS:
+        m = re.search(r"(?is)<h1[^>]*>(.*?)</h1>", page)
+        title = clean_title(re.sub(r"<[^>]+>", " ", m.group(1))) if m else ""
 
     price = find_money(lines)
 
@@ -419,23 +536,12 @@ def item_data(sess, key, url):
     dates = parse_dates(text)
     date_str = max(dates)[1] if dates else ""
 
-    desc = ""
-    for head in ("Описание", "Նկարագրություն", "Description", "Дополнительно"):
-        for i, ln in enumerate(lines):
-            if ln.lower() == head.lower() or ln.lower() == head.lower() + ":":
-                chunk = []
-                for nx in lines[i + 1:i + 12]:
-                    if re.match(r"(?i)(продавец|похож|seller|վաճառող|նմանատիպ|телефон|show phone|զանգել|позвонить|call|поделиться|կիսվել|share|բողոքել|пожаловаться)", nx):
-                        break
-                    if nx.lower().rstrip(":") in ALL_LABELS:
-                        continue
-                    chunk.append(nx)
-                desc = " ".join(chunk)[:900]
-                break
-        if desc:
-            break
+    desc = find_desc(lines)
     if not desc:
-        desc = meta(page, "og:description")[:900]
+        og = meta(page, "og:description")
+        if og and "::" not in og and len(og) >= 30 and og.strip() != title.strip():
+            desc = og[:900]
+    opts = sp["options"] or block_after(lines, ("Дополнительно", "Լրացուցիչ"))
 
     if not sp["place"]:
         for ln in lines[:80]:
@@ -449,17 +555,20 @@ def item_data(sess, key, url):
     phone = find_phone(region, text)
     photos = collect_photos(page, src)
 
-    seller, is_business = "", False
+    seller, seller_ads, seller_bio = find_seller(name, lines)
+    is_business = False
     if name == "gortsarq":
         m = re.search(r'company_id=\d+[^>]*>\s*([^<]{2,60})<', region)
-        seller = htmllib.unescape(m.group(1)).strip() if m else ""
+        if m:
+            seller = htmllib.unescape(m.group(1)).strip()
     elif name == "igma":
         biz = set(re.findall(r'/business/(\d+)', region))
         is_business = 0 < len(biz) <= 2
-        m = re.search(r'/business/\d+[^>]*>\s*([^<]{2,60})<', region)
-        seller = htmllib.unescape(m.group(1)).strip() if m else ""
 
-    reason = dealer_reason(name, lines, title, desc, seller, is_business)
+    reason = dealer_reason(name, lines, title, desc, seller, is_business, seller_ads, seller_bio)
+
+    if os.environ.get("DEBUG") == "1":
+        print("  DEBUG строки страницы:", json.dumps(lines[:140], ensure_ascii=False))
 
     print(f"  {key}: фото {len(photos)}, цена «{price}», тел {phone or '—'}, "
           f"дата {date_str or '—'}, продавец {('дилер: ' + reason) if reason else 'частный'}")
@@ -471,16 +580,26 @@ def item_data(sess, key, url):
             "wheel": sp["wheel"], "color": sp["color"], "drive": sp["drive"], "year": sp["year"],
             "state": sp["state"], "modif": sp["modif"], "salon": sp["salon"],
             "date_str": date_str, "place": sp["place"], "place_raw": sp["place"],
-            "options": strip_links(sp["options"]), "url": url, "site": name}
+            "options": strip_links(opts), "url": url, "site": name,
+            "brand": sp["brand"], "customs": sp["customs"], "owners": sp["owners"],
+            "seller": seller, "seller_ads": seller_ads}
 
 def to_armenian(sess, d):
     for k in ("title", "mileage", "body", "fuel", "gear", "wheel", "color",
-              "drive", "year", "state", "modif", "salon", "place"):
+              "drive", "year", "state", "modif", "salon", "place", "customs", "owners"):
         if d.get(k):
             d[k] = to_hy(sess, d[k])
     for k in ("options", "desc"):
         if d.get(k):
             d[k] = to_hy(sess, d[k], long_text=True)
+
+def is_complete(d):
+    """Публикуем только нормальную карточку: есть название, фото и (цена или хотя бы 2 характеристики)."""
+    if not d or not d.get("title") or not d.get("photos"):
+        return False
+    n = sum(1 for k in ("year", "mileage", "body", "fuel", "gear", "drive", "wheel", "color", "state")
+            if d.get(k))
+    return bool(d.get("price")) or n >= 2
 
 def too_old(date_str):
     if not date_str:
@@ -500,10 +619,10 @@ def hashtags(d):
     out = []
     title = d.get("title_raw") or d.get("title") or ""
     words = []
-    for w in re.split(r"[\s,]+", title):
+    for w in re.split(r"[\s,]+", title + " " + (d.get("brand") or "")):
         if re.search(r"[A-Za-z]", w):                 # марка — первое слово латиницей
             w2 = re.sub(r"[^0-9A-Za-z]", "", w)
-            if w2:
+            if w2 and w2.lower() not in SITE_WORDS:
                 words.append(w2)
     if words:
         brand = words[0]
@@ -559,7 +678,8 @@ def make_caption(sess, d):
                        ("Շարժիչ", "fuel"), ("Փոխանցման տուփ", "gear"),
                        ("Քարշակ", "drive"), ("Ղեկ", "wheel"), ("Գույն", "color"),
                        ("Վիճակ", "state"), ("Մոդիֆիկացիա", "modif"),
-                       ("Սրահ", "salon")):
+                       ("Սրահ", "salon"), ("Մաքսազերծում", "customs"),
+                       ("Սեփականատերեր", "owners")):
         if d.get(key):
             spec_l.append(f"• {label}: {d[key]}")
     if spec_l:
@@ -780,8 +900,8 @@ def main():
             ok = False
             try:
                 d = item_data(sess, key, url)
-                if not d or (not d.get("title") and not d.get("price")):
-                    print("  пустые данные:", key)
+                if not is_complete(d):
+                    print("  мало данных (нет фото/цены/характеристик), вернём в очередь:", key)
                     st["failed"][key] = st["failed"].get(key, 0) + 1
                     if st["failed"][key] < 3:
                         q.append(entry)
