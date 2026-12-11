@@ -138,6 +138,16 @@ def main_html(page):
 
 _TR = {}
 
+def src_lang(text):
+    cyr = len(re.findall(r"[А-Яа-яЁё]", text))
+    lat = len(re.findall(r"[A-Za-z]", text))
+    arm = len(re.findall(r"[\u0531-\u058F]", text))
+    if cyr and cyr >= lat and cyr >= arm * 0.3:
+        return "ru"
+    if lat > cyr and lat >= arm * 0.3 and lat > 3:
+        return "en"
+    return "auto"
+
 def translate(sess, text, tl="hy"):
     text = (text or "").strip()
     if not text:
@@ -151,7 +161,7 @@ def translate(sess, text, tl="hy"):
             break
         try:
             r = sess.get("https://translate.googleapis.com/translate_a/single",
-                         params={"client": "gtx", "sl": "auto", "tl": tl,
+                         params={"client": "gtx", "sl": src_lang(text), "tl": tl,
                                  "dt": "t", "q": text[:2000]}, timeout=30)
             res = "".join(p[0] for p in r.json()[0] if p and p[0]).strip()
             if res:
@@ -305,7 +315,9 @@ LABELS = {
     "wheel":   ("Руль", "Расположение руля", "Ղեկ", "Steering wheel", "Steering"),
     "color":   ("Цвет", "Գույն", "Colour", "Color", "Արտաքին գույն"),
     "drive":   ("Привод", "Ձգում", "Քարշակ", "Drive"),
-    "year":    ("Год выпуска", "Տարեթիվ", "Թողարկման տարեթիվ", "Year", "Year of release"),
+    "year":    ("Год выпуска", "Տարի", "Տարեթիվ", "Թողարկման տարեթիվ", "Year", "Year of release"),
+    "model":   ("Модель", "Մոդել", "Model"),
+    "volume":  ("Объем двигателя", "Объём двигателя", "Շարժիչի ծավալը", "Շարժիչի ծավալ", "Engine volume"),
     "state":   ("Состояние транспорта", "Состояние", "Վիճակ", "Condition"),
     "modif":   ("Модификация", "Modification"),
     "salon":   ("Салон", "Սրահ", "Interior"),
@@ -468,6 +480,24 @@ def find_desc(lines):
                     return txt[:900]
     return ""
 
+def desc_after_specs(lines):
+    """На ivi описание идёт без заголовка — сразу после списка характеристик."""
+    last = -1
+    for i, ln in enumerate(lines[:150]):
+        if ln.lower().strip().rstrip(":") in ALL_LABELS:
+            last = i
+    if last < 0:
+        return ""
+    chunk = []
+    for nx in lines[last + 2:last + 30]:            # last+1 — значение последней характеристики
+        if is_stop(nx) or re.search(r"[\d\s]\s*[$֏€]|^[$֏€]\s*\d", nx):
+            break                                    # дальше уже цена/продавец/«похожие»
+        if nx.lower().rstrip(":") in ALL_LABELS or len(nx) < 2:
+            continue
+        chunk.append(nx)
+    txt = " ".join(chunk).strip()
+    return txt[:900] if len(txt) > 10 else ""
+
 def block_after(lines, heads, maxn=8):
     """Список значений под заголовком (например «Дополнительно» на gortsarq)."""
     hs = {h.lower() for h in heads}
@@ -505,6 +535,28 @@ def find_seller(name, lines):
             return lines[j - 1], None, ""
     return "", None, ""
 
+def place_near_date(lines):
+    """Место стоит рядом с датой: «Երևան , Շենգավիթ | 18.11.2026 | N 60538 | 100 / այսօր 6»."""
+    for i, ln in enumerate(lines[:120]):
+        if "|" in ln and re.search(r"\d{2}\.\d{2}\.\d{4}", ln):
+            return ln.split("|")[0].strip()
+        if re.fullmatch(r"\d{2}\.\d{2}\.\d{4}", ln):
+            j = i - 1
+            while j >= 0 and lines[j].strip() in ("|", "·", "-", "—", "•"):
+                j -= 1
+            if j >= 0:
+                c = lines[j].strip()
+                if 2 < len(c) < 60 and not re.search(r"\d{3,}", c):
+                    return c
+    return ""
+
+def tidy_place(p):
+    """Только регион/город/район: без улицы и номера дома."""
+    p = re.sub(r"\s+,", ",", p or "")
+    parts = [x.strip() for x in p.split(",") if x.strip()]
+    parts = [x for x in parts if not re.search(r"\d", x)]
+    return ", ".join(parts[:2])
+
 def item_data(sess, key, url):
     name = key.split(":", 1)[0]
     src = SOURCES[name]
@@ -540,6 +592,8 @@ def item_data(sess, key, url):
     date_str = max(dates)[1] if dates else ""
 
     desc = find_desc(lines)
+    if not desc and name == "ivi":
+        desc = desc_after_specs(lines)
     if not desc:
         og = meta(page, "og:description")
         if og and "::" not in og and len(og) >= 30 and og.strip() != title.strip():
@@ -547,10 +601,16 @@ def item_data(sess, key, url):
     opts = sp["options"] or block_after(lines, ("Дополнительно", "Լրացուցիչ"))
 
     if not sp["place"]:
+        sp["place"] = place_near_date(lines)
+    if not sp["place"]:
         for ln in lines[:80]:
             if " — " in ln and len(ln) < 60 and not re.search(r"\d", ln):
                 sp["place"] = ln.replace(" — ", ", ")
                 break
+    sp["place"] = tidy_place(sp["place"])
+    m_own = re.match(r"\s*(\d+)", sp["owners"] or "")
+    if m_own:
+        sp["owners"] = m_own.group(1)                 # «1 սեփականատեր» -> «1»
     mil = sp["mileage"]
     if re.fullmatch(r"[\d\s.,]+", mil or ""):
         sp["mileage"] = fmt_num(mil) + " կմ"
@@ -585,11 +645,15 @@ def item_data(sess, key, url):
             "date_str": date_str, "place": sp["place"], "place_raw": sp["place"],
             "options": strip_links(opts), "url": url, "site": name,
             "brand": sp["brand"], "customs": sp["customs"], "owners": sp["owners"],
+            "model": sp["model"], "volume": sp["volume"],
+            "brand_show": "" if (sp["brand"] and sp["brand"].lower() in title.lower()) else sp["brand"],
+            "model_show": "" if (sp["model"] and sp["model"].lower() in title.lower()) else sp["model"],
             "seller": seller, "seller_ads": seller_ads}
 
 def to_armenian(sess, d):
     for k in ("title", "mileage", "body", "fuel", "gear", "wheel", "color",
-              "drive", "year", "state", "modif", "salon", "place", "customs", "owners"):
+              "drive", "year", "state", "modif", "salon", "place", "customs", "owners",
+              "volume", "brand_show", "model_show"):
         if d.get(k):
             d[k] = to_hy(sess, d[k])
     for k in ("options", "desc"):
@@ -642,7 +706,9 @@ def hashtags(d):
                      ("купе", "#կուպե"), ("կուպե", "#կուպե"),
                      ("кабриолет", "#կաբրիոլետ"), ("կաբրիոլետ", "#կաբրիոլետ"),
                      ("пикап", "#պիկապ"), ("պիկապ", "#պիկապ"),
-                     ("минивэн", "#մինիվեն"), ("մինիվեն", "#մինիվեն")):
+                     ("минивэн", "#մինիվեն"), ("մինիվեն", "#մինիվեն"),
+                     ("փիքափ", "#պիկապ"), ("հեչբեք", "#հետչբեք"), ("ֆուրգոն", "#ֆուրգոն"),
+                     ("фургон", "#ֆուրգոն")):
         if key in body:
             out.append(tag)
             break
@@ -677,10 +743,11 @@ def make_caption(sess, d):
         head.append("💰 " + d["price"])
 
     spec_l = []
-    for label, key in (("Տարեթիվ", "year"), ("Վազք", "mileage"), ("Թափք", "body"),
-                       ("Շարժիչ", "fuel"), ("Փոխանցման տուփ", "gear"),
-                       ("Քարշակ", "drive"), ("Ղեկ", "wheel"), ("Գույն", "color"),
-                       ("Վիճակ", "state"), ("Մոդիֆիկացիա", "modif"),
+    for label, key in (("Մակնիշ", "brand_show"), ("Մոդել", "model_show"),
+                       ("Տարեթիվ", "year"), ("Վազք", "mileage"), ("Թափք", "body"),
+                       ("Շարժիչ", "fuel"), ("Շարժիչի ծավալ", "volume"),
+                       ("Փոխանցման տուփ", "gear"), ("Քարշակ", "drive"), ("Ղեկ", "wheel"),
+                       ("Գույն", "color"), ("Վիճակ", "state"), ("Մոդիֆիկացիա", "modif"),
                        ("Սրահ", "salon"), ("Մաքսազերծում", "customs"),
                        ("Սեփականատերեր", "owners")):
         if d.get(key):
