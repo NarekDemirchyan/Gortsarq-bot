@@ -227,6 +227,7 @@ DEALER_BADGES = {"կազմակերպություն", "ավտոսրահ", "դիլ
 DEALER_NAME_WORDS = ("cars", "motors", "motor", "auto", "avto", "salon", "group", "llc",
                      "ավտո", "սպը", "ավտոսրահ", "ավտոսալոն", "ооо", "автосалон", "автодом")
 
+DIAG_DONE = set()
 SELLER_MAX_ADS = 4          # у частного продавца обычно мало объявлений
 DEALER_BIO_WORDS = ("առք և վաճառք", "առք ու վաճառք", "ծառայությունը", "ծառայություններ",
                     "ավտոսրահ", "ավտովաճառք", "ընկերություն", "կազմակերպություն",
@@ -288,7 +289,14 @@ def spec(lines, names):
     for i, ln in enumerate(lines):
         l = ln.lower().strip()
         for n in low:
-            if l == n or l == n + ":":
+            rest = l[len(n):] if l.startswith(n) else None
+            fuzzy = (rest is not None and len(n) >= 4 and len(l) <= len(n) + 25
+                     and re.match(r"^\s*[\(,]", rest) is not None)
+            if l == n or l == n + ":" or fuzzy:
+                if fuzzy and ":" in ln:                      # «Пробег (км): 120000» в одной строке
+                    v = ln.split(":", 1)[1].strip()
+                    if v:
+                        return v[:80]
                 for j in range(i + 1, min(i + 3, len(lines))):
                     cand = lines[j].strip()
                     cl = cand.lower().rstrip(":")
@@ -463,7 +471,18 @@ def is_stop(ln):
     low = ln.lower().strip()
     return low.startswith(STOP_STARTS) or bool(re.match(r"^\d+\s+(հայտարարություն|объявлен)", low))
 
+def seller_block_start(lines):
+    """Индекс, с которого начинается блок продавца (инициал, имя, «Дата регистрации»)."""
+    for j, ln in enumerate(lines):
+        if re.match(r"(?i)^(дата регистрации|գրանցման ամսաթիվ)", ln):
+            k = j - 1
+            if k >= 1 and len(lines[k - 1].strip()) == 1:      # буква-аватар перед именем
+                k -= 1
+            return max(k, 0)
+    return len(lines)
+
 def find_desc(lines):
+    lines = lines[:seller_block_start(lines)]
     for head in ("описание", "նկարագրություն", "description"):
         for i, ln in enumerate(lines):
             if ln.lower().strip().rstrip(":") == head:
@@ -535,6 +554,15 @@ def find_seller(name, lines):
             return lines[j - 1], None, ""
     return "", None, ""
 
+GENERIC_TITLE_WORDS = {"մեքենա", "մեքենան", "մաշին", "meqena", "mekena", "mekenan", "mashin", "mashina",
+                       "машина", "авто", "автомобиль", "վաճառվում", "է", "վաճառք", "վաճառվումա",
+                       "sale", "for", "car", "cars", "продаю", "продается", "продам", "ավտո", "avto",
+                       "auto", "ավտոմեքենա", "շտապ", "շատ", "срочно", "vachar", "vacharvum"}
+
+def is_generic_title(t):
+    words = re.findall(r"[^\W\d_]+", (t or "").lower())
+    return not words or all(w in GENERIC_TITLE_WORDS for w in words)
+
 def place_near_date(lines):
     """Место стоит рядом с датой: «Երևան , Շենգավիթ | 18.11.2026 | N 60538 | 100 / այսօր 6»."""
     for i, ln in enumerate(lines[:120]):
@@ -588,6 +616,9 @@ def item_data(sess, key, url):
     if not any(sp[k] for k in ("year", "mileage", "fuel", "gear", "body")):
         sp = get_specs(to_lines(page))          # запасной вариант: вся страница
 
+    if is_generic_title(title) and sp["brand"]:
+        title = " ".join(x for x in (sp["brand"], sp["model"], re.sub(r"\D", "", sp["year"])[:4]) if x)
+
     dates = parse_dates(text)
     date_str = max(dates)[1] if dates else ""
 
@@ -611,6 +642,10 @@ def item_data(sess, key, url):
     m_own = re.match(r"\s*(\d+)", sp["owners"] or "")
     if m_own:
         sp["owners"] = m_own.group(1)                 # «1 սեփականատեր» -> «1»
+    if not sp["mileage"] and name not in DIAG_DONE:
+        DIAG_DONE.add(name)
+        print(f"  ДИАГНОСТИКА {name}: пробег не найден, строки страницы:",
+              json.dumps([l[:80] for l in lines[:90]], ensure_ascii=False))
     mil = sp["mileage"]
     if re.fullmatch(r"[\d\s.,]+", mil or ""):
         sp["mileage"] = fmt_num(mil) + " կմ"
@@ -682,46 +717,62 @@ def too_old(date_str):
 TWO_WORD_BRANDS = {"land rover", "range rover", "mercedes benz", "alfa romeo",
                    "great wall", "rolls royce", "aston martin", "lynk co"}
 
+BODY_TAGS = (("внедорожник", "#ջիպ"), ("suv", "#ջիպ"), ("ջիպ", "#ջիպ"),
+             ("кроссовер", "#քրոսովեր"), ("քրոսովեր", "#քրոսովեր"),
+             ("седан", "#սեդան"), ("sedan", "#սեդան"), ("սեդան", "#սեդան"),
+             ("хетчбэк", "#հետչբեք"), ("хэтчбек", "#հետչբեք"), ("hatchback", "#հետչբեք"),
+             ("հետչբեք", "#հետչբեք"), ("հեչբեք", "#հետչբեք"),
+             ("универсал", "#ունիվերսալ"), ("ունիվերսալ", "#ունիվերսալ"),
+             ("купе", "#կուպե"), ("կուպե", "#կուպե"),
+             ("кабриолет", "#կաբրիոլետ"), ("կաբրիոլետ", "#կաբրիոլետ"),
+             ("пикап", "#պիկապ"), ("պիկապ", "#պիկապ"), ("փիքափ", "#պիկապ"),
+             ("минивэн", "#մինիվեն"), ("մինիվեն", "#մինիվեն"),
+             ("фургон", "#ֆուրգոն"), ("ֆուրգոն", "#ֆուրգոն"))
+FUEL_TAGS = (("бензин", "#բենզին"), ("բենզին", "#բենզին"), ("дизел", "#դիզել"), ("դիզել", "#դիզել"),
+             ("гибрид", "#հիբրիդ"), ("հիբրիդ", "#հիբրիդ"), ("электро", "#էլեկտրո"), ("էլեկտր", "#էլեկտրո"),
+             ("газ", "#գազ"), ("գազ", "#գազ"))
+NOT_A_BRAND = SITE_WORDS | {"meqena", "mekena", "mashin", "car", "cars", "auto", "avto", "sale"}
+
+def clean_tag(x):
+    return re.sub(r"[^0-9A-Za-z\u0531-\u058FА-Яа-яЁё]", "", x or "")
+
 def hashtags(d):
+    """2–3 тега про саму машину: марка, модель, кузов, топливо. Без общих («машина») и без города."""
     out = []
+
+    def add(t):
+        if len(t) > 3 and t.lower() not in {x.lower() for x in out}:
+            out.append(t)
+
     title = d.get("title_raw") or d.get("title") or ""
-    words = []
-    for w in re.split(r"[\s,]+", title + " " + (d.get("brand") or "")):
-        if re.search(r"[A-Za-z]", w):                 # марка — первое слово латиницей
-            w2 = re.sub(r"[^0-9A-Za-z]", "", w)
-            if w2 and w2.lower() not in SITE_WORDS:
-                words.append(w2)
-    if words:
-        brand = words[0]
-        if len(words) > 1 and (words[0] + " " + words[1]).lower() in TWO_WORD_BRANDS:
-            brand += words[1]
-        if len(brand) > 1:
-            out.append("#" + brand)
+    brand = (d.get("brand") or "").strip()
+    model = (d.get("model") or "").strip()
+    if not brand:                                    # марка из названия: слова латиницей
+        toks = [re.sub(r"[^0-9A-Za-z]", "", w) for w in re.split(r"[\s,]+", title) if re.search(r"[A-Za-z]", w)]
+        toks = [t for t in toks if t and t.lower() not in NOT_A_BRAND]
+        if toks:
+            brand, rest = toks[0], toks[1:2]
+            if len(toks) > 1 and (toks[0] + " " + toks[1]).lower() in TWO_WORD_BRANDS:
+                brand, rest = toks[0] + " " + toks[1], toks[2:3]
+            if not model and rest and not rest[0].isdigit():
+                model = rest[0]
+    if brand and brand.lower() not in NOT_A_BRAND:
+        add("#" + clean_tag(brand))
+    if model:
+        add("#" + clean_tag(model))
     body = (d.get("body_raw") or d.get("body") or "").lower()
-    for key, tag in (("внедорожник", "#ջիպ"), ("suv", "#ջիպ"), ("ջիպ", "#ջիպ"),
-                     ("кроссовер", "#քրոսովեր"), ("քրոսովեր", "#քրոսովեր"),
-                     ("седан", "#սեդան"), ("sedan", "#սեդան"), ("սեդան", "#սեդան"),
-                     ("хетчбэк", "#հետչբեք"), ("хэтчбек", "#հետչբեք"), ("hatchback", "#հետչբեք"), ("հետչբեք", "#հետչբեք"),
-                     ("универсал", "#ունիվերսալ"), ("ունիվերսալ", "#ունիվերսալ"),
-                     ("купе", "#կուպե"), ("կուպե", "#կուպե"),
-                     ("кабриолет", "#կաբրիոլետ"), ("կաբրիոլետ", "#կաբրիոլետ"),
-                     ("пикап", "#պիկապ"), ("պիկապ", "#պիկապ"),
-                     ("минивэн", "#մինիվեն"), ("մինիվեն", "#մինիվեն"),
-                     ("փիքափ", "#պիկապ"), ("հեչբեք", "#հետչբեք"), ("ֆուրգոն", "#ֆուրգոն"),
-                     ("фургон", "#ֆուրգոն")):
+    for key, tag in BODY_TAGS:
         if key in body:
-            out.append(tag)
+            add(tag)
             break
-    where = (d.get("place_raw") or "") + " " + (d.get("title_raw") or "")
-    for city, tag in (("Ереван", "#երևան"), ("Երևան", "#երևան"), ("Yerevan", "#երևան"),
-                      ("Гюмри", "#գյումրի"), ("Գյումրի", "#գյումրի"),
-                      ("Ванадзор", "#վանաձոր"), ("Վանաձոր", "#վանաձոր"),
-                      ("Абовян", "#աբովյան"), ("Աբովյան", "#աբովյան")):
-        if city in where:
-            out.append(tag)
+    fuel = (d.get("fuel") or "").lower()
+    for key, tag in FUEL_TAGS:
+        if key in fuel:
+            add(tag)
             break
-    if len(out) < 2:
-        out.append("#ավտոմեքենա")
+    year = re.sub(r"\D", "", d.get("year") or "")[:4]
+    if len(year) == 4:
+        add("#" + year)
     return " ".join(out[:3])
 
 def cut(text, n):
@@ -748,8 +799,7 @@ def make_caption(sess, d):
                        ("Շարժիչ", "fuel"), ("Շարժիչի ծավալ", "volume"),
                        ("Փոխանցման տուփ", "gear"), ("Քարշակ", "drive"), ("Ղեկ", "wheel"),
                        ("Գույն", "color"), ("Վիճակ", "state"), ("Մոդիֆիկացիա", "modif"),
-                       ("Սրահ", "salon"), ("Մաքսազերծում", "customs"),
-                       ("Սեփականատերեր", "owners")):
+                       ("Սրահ", "salon"), ("Մաքսազերծում", "customs")):
         if d.get(key):
             spec_l.append(f"• {label}: {d[key]}")
     if spec_l:
@@ -768,7 +818,7 @@ def make_caption(sess, d):
     if tags:
         tail.append(tags)
 
-    options = d.get("options") or ""
+    options = ""            # «Օպցիաներ» не показываем: это галочки сайта, а не текст продавца
     desc = d["desc"]
 
     OPT_H, DESC_H = "⚙️ Օպցիաներ\n", "📝 Լրացուցիչ\n"
