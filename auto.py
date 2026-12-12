@@ -16,6 +16,8 @@ QUEUE_MAX      = 4000     # потолок: всего объявлений в �
 FRESH_DAYS     = 60       # берём объявления за последние 60 дней (по дате на странице)
 LIST_PAGES     = 15       # до скольки страниц списка читаем на каждом сайте (остановка раньше, если страницы кончились)
 TRIES_PER_SITE = 30       # сколько объявлений пробуем на одном сайте за запуск (старые/дилеры пропускаются)
+REPOST_WHEN_EMPTY = True  # если новых объявлений нет — повторяем уже опубликованные (ещё живые на сайте)
+REPOST_AFTER_DAYS = 2     # одно и то же объявление повторяем не чаще, чем раз в N дней
 RESET_TOKEN    = "reset-2026-12-10"   # смена этой строки = один раз обнулить память (все ID) и собрать заново
 ONLY_PRIVATE   = True
 DRY_RUN        = os.environ.get("DRY_RUN") == "1"   # DRY_RUN=1 — только печатаем, не отправляем
@@ -994,18 +996,56 @@ def load():
 def save(st):
     json.dump(st, open(STATE, "w", encoding="utf-8"), ensure_ascii=False)
 
+def try_post(sess, st, name, key, url, now):
+    """Берёт страницу объявления, проверяет и публикует. -> 'ok' | 'skip' | 'retry'"""
+    try:
+        d = item_data(sess, key, url)
+        if not is_complete(d):
+            print("  мало данных (нет фото/цены/характеристик):", key)
+            return "retry"
+        if too_old(d.get("date_str")):
+            print("  пропуск: старое", key, d["date_str"])
+            st["published"][key] = now
+            st["skipped"][key] = "old"
+            return "skip"
+        if ONLY_PRIVATE and d.get("is_dealer"):
+            print("  пропуск: дилер", key)
+            st["published"][key] = now
+            st["skipped"][key] = "dealer"
+            return "skip"
+        to_armenian(sess, d)
+        cap = make_caption(sess, d)
+        if DRY_RUN:
+            print("---- DRY_RUN ----\n" + cap + "\n-----------------")
+            if not d.get("phone"):
+                print("(без телефона: после карточки будут кнопки «Կապվել» и «Աջակցել խմբին»)")
+            ok = True
+        else:
+            ok = bool(cap) and send(sess, d, cap)
+            if ok and not d.get("phone"):
+                send_buttons(sess, d)
+        if ok:
+            st["published"][key] = now
+            st["last_src"] = name
+            print("опубликовано:", key)
+            return "ok"
+    except Exception as e:
+        print("ошибка публикации:", type(e).__name__, e)
+    return "retry"
+
 def main():
     st = load()
     if st.get("reset_token") != RESET_TOKEN:
         print("СБРОС: ID, очереди и история обнулены, собираем заново за", FRESH_DAYS, "дней")
         st = {"reset_token": RESET_TOKEN}
     good = lambda k: isinstance(k, str) and k.split(":", 1)[0] in SOURCES and ":" in k
-    for f in ("seen", "failed", "published", "init", "queues"):
+    for f in ("seen", "failed", "published", "init", "queues", "skipped"):
         if not isinstance(st.get(f), dict):
             st[f] = {}
     st["seen"] = {k: v for k, v in st["seen"].items() if good(k)}
     st["failed"] = {k: v for k, v in st["failed"].items() if good(k)}
     st["published"] = {k: v for k, v in st["published"].items() if good(k)}
+    st["skipped"] = {k: v for k, v in st["skipped"].items() if good(k)}
     st.pop("queue", None)          # старая общая очередь
     st.pop("urls", None)
     st.setdefault("last_src", "")
@@ -1013,12 +1053,14 @@ def main():
     names = list(SOURCES)
 
     # ---- 1. ищем новое на каждом сайте отдельно
+    live = {}
     today = time.strftime("%Y-%m-%d")
     for name in names:
         if over(5 * 60):
             print("время на поиск вышло")
             break
         items = discover(sess, name)
+        live[name] = items
         print(f"{name}: найдено {len(items)}")
         if not items:
             continue
@@ -1067,49 +1109,43 @@ def main():
             tries += 1
             entry = q.pop(0)
             key, url = entry.split("|", 1)
-            ok = False
-            try:
-                d = item_data(sess, key, url)
-                if not is_complete(d):
-                    print("  мало данных (нет фото/цены/характеристик), вернём в очередь:", key)
-                    st["failed"][key] = st["failed"].get(key, 0) + 1
-                    if st["failed"][key] < 3:
-                        q.append(entry)
-                    continue
-                if too_old(d.get("date_str")):
-                    print("  пропуск: старое", key, d["date_str"])
-                    st["published"][key] = now
-                    continue
-                if ONLY_PRIVATE and d.get("is_dealer"):
-                    print("  пропуск: дилер", key)
-                    st["published"][key] = now
-                    continue
-                to_armenian(sess, d)
-                cap = make_caption(sess, d)
-                if DRY_RUN:
-                    print("---- DRY_RUN ----\n" + cap + "\n-----------------")
-                    if not d.get("phone"):
-                        print("(без телефона: после карточки будут кнопки «Կապվել» и «Աջակցել խմբին»)")
-                    ok = True
-                else:
-                    ok = bool(cap) and send(sess, d, cap)
-                    if ok and not d.get("phone"):
-                        send_buttons(sess, d)
-            except Exception as e:
-                print("ошибка публикации:", type(e).__name__, e)
-            if ok:
-                st["published"][key] = now
-                st["last_src"] = name
-                print("опубликовано:", key)
+            res = try_post(sess, st, name, key, url, now)
+            if res == "ok":
                 done = True
                 break
+            if res == "skip":
+                continue
             st["failed"][key] = st["failed"].get(key, 0) + 1
-            if st["failed"][key] < 2:
+            if st["failed"][key] < 3:
                 q.append(entry)
             else:
                 print("  брошен", key)
         if done:
             break
+
+    # ---- 3. нового нет — повторяем самое давнее из уже опубликованных (если оно ещё есть на сайте)
+    if not done and REPOST_WHEN_EMPTY:
+        print("новых нет, ищем что повторить (не чаще раза в", REPOST_AFTER_DAYS, "дн.)")
+        for name in order:
+            cands = sorted((st["published"][k], k, u) for k, u in live.get(name, [])
+                           if k in st["published"] and k not in st["skipped"]
+                           and st["failed"].get(k, 0) < 3
+                           and now - st["published"][k] >= REPOST_AFTER_DAYS * 86400)
+            print(f"  {name}: можно повторить {len(cands)}")
+            tries = 0
+            for ts, key, url in cands:
+                if over(RUN_LIMIT) or tries >= 10:
+                    break
+                tries += 1
+                res = try_post(sess, st, name, key, url, now)
+                if res == "ok":
+                    done = True
+                    break
+                if res == "retry":
+                    st["failed"][key] = st["failed"].get(key, 0) + 1
+                    st["published"][key] = now          # отодвигаем, чтобы не застревать на нём
+            if done:
+                break
 
     if len(st["published"]) > 50000:
         keys_ = list(st["published"])[-20000:]
