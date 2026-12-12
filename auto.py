@@ -17,7 +17,7 @@ FRESH_DAYS     = 60       # берём объявления за последн�
 LIST_PAGES     = 15       # до скольки страниц списка читаем на каждом сайте (остановка раньше, если страницы кончились)
 TRIES_PER_SITE = 30       # сколько объявлений пробуем на одном сайте за запуск (старые/дилеры пропускаются)
 REPOST_WHEN_EMPTY = True  # если новых объявлений нет — повторяем уже опубликованные (ещё живые на сайте)
-REPOST_AFTER_DAYS = 2     # одно и то же объявление повторяем не чаще, чем раз в N дней
+REPOST_AFTER_DAYS = 1     # одно и то же объявление повторяем не чаще, чем раз в N дней
 RESET_TOKEN    = "reset-2026-12-10"   # смена этой строки = один раз обнулить память (все ID) и собрать заново
 ONLY_PRIVATE   = True
 DRY_RUN        = os.environ.get("DRY_RUN") == "1"   # DRY_RUN=1 — только печатаем, не отправляем
@@ -116,8 +116,7 @@ def get_page(sess, url):
 
 def to_lines(page):
     t = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", page)
-    t = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|td|th|dt|dd|h\d|span|a|b|strong|label)>", "\n", t)
-    t = re.sub(r"<[^>]+>", " ", t)
+    t = re.sub(r"<[^>]+>", "\n", t)
     t = htmllib.unescape(t)
     lines = []
     for ln in t.split("\n"):
@@ -502,6 +501,15 @@ def seller_block_start(lines):
             return max(k, 0)
     return len(lines)
 
+DESC_TAIL_RE = re.compile(
+    r"\s*(?:Տեղադրված է\s*)?\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}.*$|\s*\bID:\s*\d+.*$|"
+    r"\s*\d[\d,]*\.\d{2}\s*[$֏€].*$|\s*Рекламный блок.*$|"
+    r"\s*(Գրեք ձեր հարցը|Ցույց տալ հեռախոսահամարը|Ավելացնել ցանկալի|Համեմատել|"
+    r"Показать телефон|Написать продавцу|Добавить в избранное|Сравнить)\b.*$", re.S)
+
+def trim_desc(txt):
+    return DESC_TAIL_RE.sub("", txt or "").strip()
+
 def find_desc(lines):
     lines = lines[:seller_block_start(lines)]
     for head in ("описание", "նկարագրություն", "description"):
@@ -515,7 +523,7 @@ def find_desc(lines):
                         continue
                     chunk.append(nx)
                 txt = " ".join(chunk).strip()
-                txt = re.split(r"Տեղադրված է\s*\d", txt)[0].strip()
+                txt = trim_desc(re.split(r"Տեղադրված է\s*\d", txt)[0])
                 if len(txt) > 10:
                     return txt[:900]
     return ""
@@ -694,7 +702,7 @@ def item_data(sess, key, url):
           f"дата {date_str or '—'}, продавец {('дилер: ' + reason) if reason else 'частный'}")
 
     return {"title": title, "title_raw": title, "price": price,
-            "desc": strip_links(desc), "phone": phone,
+            "desc": strip_links(trim_desc(desc)), "phone": phone,
             "photos": photos, "is_dealer": bool(reason), "mileage": sp["mileage"],
             "body": sp["body"], "body_raw": sp["body"], "fuel": sp["fuel"], "gear": sp["gear"],
             "wheel": sp["wheel"], "color": sp["color"], "drive": sp["drive"], "year": sp["year"],
@@ -1006,12 +1014,12 @@ def try_post(sess, st, name, key, url, now):
         if too_old(d.get("date_str")):
             print("  пропуск: старое", key, d["date_str"])
             st["published"][key] = now
-            st["skipped"][key] = "old"
+            st["skipped"][key] = now
             return "skip"
         if ONLY_PRIVATE and d.get("is_dealer"):
             print("  пропуск: дилер", key)
             st["published"][key] = now
-            st["skipped"][key] = "dealer"
+            st["skipped"][key] = now
             return "skip"
         to_armenian(sess, d)
         cap = make_caption(sess, d)
@@ -1045,7 +1053,13 @@ def main():
     st["seen"] = {k: v for k, v in st["seen"].items() if good(k)}
     st["failed"] = {k: v for k, v in st["failed"].items() if good(k)}
     st["published"] = {k: v for k, v in st["published"].items() if good(k)}
-    st["skipped"] = {k: v for k, v in st["skipped"].items() if good(k)}
+    now_ts = time.time()
+    st["skipped"] = {k: (v if isinstance(v, (int, float)) else now_ts)
+                     for k, v in st["skipped"].items() if good(k)}
+    st["skipped"] = {k: v for k, v in st["skipped"].items() if now_ts - v < 5 * 86400}
+    if st.get("failed_day") != time.strftime("%Y-%m-%d"):
+        st["failed"] = {}                      # ошибки «забываем» раз в сутки
+        st["failed_day"] = time.strftime("%Y-%m-%d")
     st.pop("queue", None)          # старая общая очередь
     st.pop("urls", None)
     st.setdefault("last_src", "")
@@ -1090,6 +1104,21 @@ def main():
     if len(st["seen"]) > 30000:
         keep = list(st["seen"])[-30000:]
         st["seen"] = {k: st["seen"][k] for k in keep}
+    print("пул на сайтах:", {n: len(live.get(n, [])) for n in names})
+    if sum(len(v) for v in st["queues"].values()) == 0:
+        t0 = time.time()
+        for name in names:
+            pool = sorted((st["published"].get(k, 0), k, u) for k, u in live.get(name, [])
+                          if k not in st["skipped"] and st["failed"].get(k, 0) < 3
+                          and t0 - st["published"].get(k, 0) >= REPOST_AFTER_DAYS * 86400)
+            st["queues"][name] = [f"{k}|{u}" for _, k, u in pool]     # самые давние по публикации — первыми
+        print("очереди пополнены из пула за", FRESH_DAYS, "дней")
+    for name in names:
+        keys = [k for k, _ in live.get(name, [])]
+        n_skip = sum(1 for k in keys if k in st["skipped"])
+        n_pub = sum(1 for k in keys if k in st["published"] and k not in st["skipped"])
+        print(f"  итого {name}: на сайте {len(keys)}, уже публиковалось {n_pub}, "
+              f"пропущено (дилер/старое) {n_skip}, в очереди {len(st['queues'].get(name, []))}")
     print("очереди:", {n: len(st["queues"].get(n, [])) for n in names})
 
     # ---- 2. публикуем ОДНУ карточку: сайты по кругу, пустой сайт пропускаем
