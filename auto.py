@@ -22,7 +22,7 @@ DRY_RUN        = os.environ.get("DRY_RUN") == "1"   # DRY_RUN=1 — только
 LIMIT          = 1000     # лимит подписи (у Telegram 1024), с запасом
 
 # телефоны самих сайтов (если вдруг попадут в объявление) — сюда можно дописать цифры без пробелов
-SITE_PHONES = set()
+SITE_PHONES = {"37477517575"}      # цифры: телефон из подвала gortsarq.am
 
 START      = time.time()
 RUN_LIMIT  = 9 * 60       # после этого новые объявления не начинаем
@@ -57,9 +57,9 @@ SOURCES = {
     },
     "gortsarq": {
         "base": "https://gortsarq.am",
-        "list_url": lambda p: ("https://gortsarq.am/ru/2378c-legkovye-avtomobili/"
+        "list_url": lambda p: ("https://gortsarq.am/2378c-mardatar-avtomeqenaner/"
                                + (f"page-{p}/" if p > 1 else "")),
-        "link_re": re.compile(PFX + r"(https?://gortsarq\.am)?(/ru/(\d+)p-[a-z0-9\-_%]+/)", re.I),
+        "link_re": re.compile(PFX + r"(https?://gortsarq\.am)?(/(?:ru/)?(\d+)p-[a-z0-9\-_%]+/)", re.I),
         "photo_re": re.compile(r"https://gortsarq\.am/images/detailed/[^\s\"'<>)]+?\.(?:jpg|jpeg|png|webp)", re.I),
     },
     "igma": {
@@ -124,8 +124,15 @@ def to_lines(page):
             lines.append(ln)
     return lines
 
-def main_html(page):
-    """Часть страницы с самим объявлением: от заголовка <h1> до блока «похожие»."""
+def main_html(page, name=""):
+    """Часть страницы с самим объявлением (без шапки, подвала и чужих объявлений)."""
+    if name == "gortsarq":
+        m = re.search(r"Особенности", page)
+        h1 = re.search(r"<h1\b", page, re.I)
+        start = m.start() if m else (h1.start() if h1 else 0)
+        e = re.search(r"Գրանցման ամսաթիվ|Дата регистрации|Registration date", page[start:])
+        end = start + e.end() + 80 if e else len(page)
+        return page[start:end]
     m = re.search(r"<h1\b", page, re.I) or re.search(r"^# ", page, re.M)
     start = m.start() if m else 0
     sm = SIMILAR_RE.search(page, start + 500)
@@ -312,21 +319,24 @@ def spec(lines, names):
     return ""
 
 LABELS = {
-    "brand":   ("Марка (Бренд)", "Марка", "Մակնիշ", "Brand"),
-    "customs": ("Статус растаможки", "Растаможен", "Մաքսազերծված է", "Մաքսազերծված", "Customs"),
+    "brand":   ("Ավտոմեքենայի մակնիշը", "Ապրանքանիշ (Բրենդ)", "Ապրանքանիշ", "Марка (Бренд)", "Марка", "Մակնիշ", "Brand"),
+    "customs": ("Статус растаможки", "Растаможен", "Մաքսազերծման կարգավիճակ", "Մաքսազերծված է", "Մաքսազերծված", "Customs"),
     "owners":  ("Количество владельцев", "Սեփականատերերի քանակ", "Սեփականատերերի թիվը"),
     "extras":  ("Дополнительно", "Լրացուցիչ"),
     "mileage": ("Пробег (км или мили)", "Пробег (км)", "Пробег", "Վազք", "Mileage"),
     "body":    ("Тип кузова", "Кузов", "Թափք", "Body type", "Body", "Տիպ"),
-    "fuel":    ("Двигатель", "Тип двигателя", "Շարժիչ", "Շարժիչի տեսակ", "Engine type", "Engine"),
+    "fuel":    ("Двигатель", "Тип двигателя", "Վառելիքի տեսակ", "Շարժիչ", "Շարժիչի տեսակ", "Engine type", "Engine"),
     "gear":    ("Коробка передач", "Коробка", "Փոխանցման տուփ", "Gearbox", "Transmission"),
-    "wheel":   ("Руль", "Расположение руля", "Ղեկ", "Steering wheel", "Steering"),
+    "wheel":   ("Руль", "Расположение руля", "Ղեկի տեղակայում", "Ղեկ", "Steering wheel", "Steering"),
     "color":   ("Цвет", "Գույն", "Colour", "Color", "Արտաքին գույն"),
-    "drive":   ("Привод", "Ձգում", "Քարշակ", "Drive"),
-    "year":    ("Год выпуска", "Տարի", "Տարեթիվ", "Թողարկման տարեթիվ", "Year", "Year of release"),
-    "model":   ("Модель", "Մոդել", "Model"),
-    "volume":  ("Объем двигателя", "Объём двигателя", "Շարժիչի ծավալը", "Շարժիչի ծավալ", "Engine volume"),
-    "state":   ("Состояние транспорта", "Состояние", "Վիճակ", "Condition"),
+    "drive":   ("Привод", "Հաղորդակ (Պրիվոդ)", "Հաղորդակ", "Ձգում", "Քարշակ", "Drive"),
+    "year":    ("Год выпуска", "Թողարկման տարեթիվ", "Տարի", "Տարեթիվ", "Թողարկման տարեթիվ", "Year", "Year of release"),
+    "model":   ("Ավտոմեքենայի մոդելը", "Модель", "Մոդել", "Model"),
+    "docs":    ("Փաստաթղթեր", "Документы"),
+    "gas":     ("Գազի սարքավորումներ", "Газовое оборудование"),
+    "volume":  ("Շարժիչի աշխատանքային ծավալ", "Շարժիչի ծավալը", "Շարժիչի ծավալ", "Рабочий объем двигателя",
+                "Объем двигателя", "Объём двигателя", "Engine volume"),
+    "state":   ("Состояние транспорта", "Состояние", "Ներկա վիճակը", "Վիճակ", "Condition"),
     "modif":   ("Модификация", "Modification"),
     "salon":   ("Салон", "Սրահ", "Interior"),
     "options": ("Опции", "Օպցիաներ", "Options"),
@@ -391,10 +401,18 @@ def fmt_num(s):
 
 NUM = r"(?<![\d.,])(\d{1,3}(?:[ ,]\d{3})+|\d+)(?:[.,]\d{1,2})?"
 
+def meta_price(page):
+    amt = meta(page, "product:price:amount") or meta(page, "og:price:amount")
+    cur = (meta(page, "product:price:currency") or meta(page, "og:price:currency")).upper()
+    digits = re.sub(r"\D", "", re.sub(r"[.,]\d{1,2}$", "", amt or ""))
+    sym = {"USD": "$", "AMD": "֏", "EUR": "€"}.get(cur, "")
+    if digits and sym and int(digits) > 0:
+        return f"{int(digits):,}".replace(",", " ") + " " + sym
+    return ""
+
 def find_money(lines):
-    """Цена. Число и знак валюты на сайтах бывают в соседних строках («18 000» / «$»)
-    или знак стоит перед числом («$14,000.00») — склеиваем и разбираем по строкам.
-    Слишком маленькие суммы (курс валют в шапке) не берём."""
+    """Первая цена в тексте объявления (одна валюта — как на сайте).
+    Число и знак валюты бывают в соседних строках, знак бывает и перед числом («$14,000.00»)."""
     TOK = r"\d{1,3}(?:[ ,]\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?"
     CURS = r"\$|֏|€|դր\.?|AMD|USD|EUR"
     merged, i, n = [], 0, len(lines[:200])
@@ -412,44 +430,44 @@ def find_money(lines):
         return {"$": "$", "usd": "$", "֏": "֏", "դր": "֏", "amd": "֏", "€": "€", "eur": "€"}.get(c, "")
 
     MIN = {"$": 300, "֏": 50000, "€": 300}
-    out = {}
 
-    def add(cur, num):
-        if not cur or cur in out:
-            return
+    def ok(cur, num):
         digits = re.sub(r"\D", "", re.sub(r"[.,]\d{1,2}$", "", num.strip()))
-        if digits and int(digits) >= MIN.get(cur, 0):      # курс «1 $ = 385 ֏» из шапки не берём
-            out[cur] = f"{int(digits):,}".replace(",", " ") + " " + cur
+        if cur and digits and int(digits) >= MIN.get(cur, 0):
+            return f"{int(digits):,}".replace(",", " ") + " " + cur
+        return ""
 
     for ln in merged:
         for m in re.finditer(r"(?<![\d.,])(" + TOK + r")\s*(" + CURS + r")", ln, re.I):
-            add(norm(m.group(2)), m.group(1))
+            r = ok(norm(m.group(2)), m.group(1))
+            if r:
+                return r
         for m in re.finditer(r"(" + CURS + r")\s*(" + TOK + r")(?![\d])", ln, re.I):
-            add(norm(m.group(1)), m.group(2))
-        if "$" in out and "֏" in out:
-            break
-    parts = [out[c] for c in ("$", "֏") if c in out]
-    if not parts and "€" in out:
-        parts = [out["€"]]
-    return " · ".join(parts)
+            r = ok(norm(m.group(1)), m.group(2))
+            if r:
+                return r
+    return ""
 
-def find_phone(region_html, region_text):
-    """Телефон только из блока самого объявления (не из шапки/подвала сайта)."""
-    m = re.search(r"tel:(\+?[\d\-\s()]{7,})", region_html)
-    raw = m.group(1) if m else ""
-    if not raw:
-        m = (re.search(r"\+374[\s\-()]*\d{2}[\s\-()]*\d{2,3}[\s\-]*\d{2,3}[\s\-]*\d{0,3}", region_text)
-             or re.search(r"\b0\d{2}[\s\-]?\d{2}[\s\-]?\d{2}[\s\-]?\d{2}\b", region_text))
-        raw = m.group(0) if m else ""
+def fmt_phone(raw):
     digits = re.sub(r"\D", "", raw)
-    if digits in SITE_PHONES:
-        return ""
-    if digits.startswith("374") and len(digits) == 11:
-        return f"+374 {digits[3:5]} {digits[5:]}"
     if digits.startswith("0") and len(digits) == 9:
-        return f"+374 {digits[1:3]} {digits[3:]}"
-    if 9 <= len(digits) <= 12 and "x" not in raw.lower():
-        return "+" + digits
+        digits = "374" + digits[1:]
+    if digits.startswith("374") and len(digits) == 11:
+        return digits, f"+374 {digits[3:5]} {digits[5:]}"
+    if 9 <= len(digits) <= 12:
+        return digits, "+" + digits
+    return "", ""
+
+def find_phone(page_html, region_text):
+    """Номер продавца: tel:-ссылки по всей странице + номера в тексте объявления.
+    Номер самого сайта (SITE_PHONES) пропускаем."""
+    cands = [m.group(1) for m in re.finditer(r"tel:(\+?[\d\-\s()]{7,})", page_html)]
+    cands += re.findall(r"\+374[\s\-()]*\d{2}[\s\-()]*\d{2,3}[\s\-]*\d{2,3}[\s\-]*\d{0,3}", region_text)
+    cands += re.findall(r"\b0\d{2}[\s\-]?\d{2}[\s\-]?\d{2}[\s\-]?\d{2}\b", region_text)
+    for raw in cands:
+        digits, shown = fmt_phone(raw)
+        if shown and digits not in SITE_PHONES:
+            return shown
     return ""
 
 def parse_dates(text):
@@ -469,7 +487,8 @@ STOP_STARTS = ("продавец", "похож", "seller", "վաճառող", "ն
 
 def is_stop(ln):
     low = ln.lower().strip()
-    return low.startswith(STOP_STARTS) or bool(re.match(r"^\d+\s+(հայտարարություն|объявлен)", low))
+    return (low.startswith(STOP_STARTS) or bool(re.match(r"^\d+\s+(հայտարարություն|объявлен)", low))
+            or bool(re.match(r"^\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}", low)))
 
 def seller_block_start(lines):
     """Индекс, с которого начинается блок продавца (инициал, имя, «Дата регистрации»)."""
@@ -567,7 +586,9 @@ def place_near_date(lines):
     """Место стоит рядом с датой: «Երևան , Շենգավիթ | 18.11.2026 | N 60538 | 100 / այսօր 6»."""
     for i, ln in enumerate(lines[:120]):
         if "|" in ln and re.search(r"\d{2}\.\d{2}\.\d{4}", ln):
-            return ln.split("|")[0].strip()
+            first = ln.split("|")[0].strip()
+            if first and not re.search(r"\d", first):          # не «Տեղադրված է 08.12.2026 …»
+                return first
         if re.fullmatch(r"\d{2}\.\d{2}\.\d{4}", ln):
             j = i - 1
             while j >= 0 and lines[j].strip() in ("|", "·", "-", "—", "•"):
@@ -595,7 +616,7 @@ def item_data(sess, key, url):
     if not page:
         return {}
 
-    region = main_html(page)
+    region = main_html(page, name)
     lines = to_lines(region)
     text = "\n".join(lines)
 
@@ -608,18 +629,17 @@ def item_data(sess, key, url):
         m = re.search(r"(?is)<h1[^>]*>(.*?)</h1>", page)
         title = clean_title(re.sub(r"<[^>]+>", " ", m.group(1))) if m else ""
 
-    price = find_money(lines)
+    price = meta_price(page) or find_money(lines)
 
     def get_specs(ls):
         return {k: spec(ls, v) for k, v in LABELS.items()}
     sp = get_specs(lines)
-    if not any(sp[k] for k in ("year", "mileage", "fuel", "gear", "body")):
-        sp = get_specs(to_lines(page))          # запасной вариант: вся страница
 
     if is_generic_title(title) and sp["brand"]:
-        title = " ".join(x for x in (sp["brand"], sp["model"], re.sub(r"\D", "", sp["year"])[:4]) if x)
+        title = " ".join(x for x in (short_brand(sp["brand"]), sp["model"], re.sub(r"\D", "", sp["year"])[:4]) if x)
 
-    dates = parse_dates(text)
+    dates = parse_dates("\n".join(l for l in lines
+                                   if not re.match(r"(?i)^(дата регистрации|գրանցման ամսաթիվ)", l)))
     date_str = max(dates)[1] if dates else ""
 
     desc = find_desc(lines)
@@ -632,12 +652,12 @@ def item_data(sess, key, url):
     opts = sp["options"] or block_after(lines, ("Дополнительно", "Լրացուցիչ"))
 
     if not sp["place"]:
-        sp["place"] = place_near_date(lines)
-    if not sp["place"]:
-        for ln in lines[:80]:
-            if " — " in ln and len(ln) < 60 and not re.search(r"\d", ln):
-                sp["place"] = ln.replace(" — ", ", ")
+        for ln in lines[:12]:
+            if " — " in ln and len(ln) < 70 and not re.search(r"\d", ln.split("|")[0]):
+                sp["place"] = ln.split("|")[0].replace(" — ", ", ").strip()
                 break
+    if not sp["place"]:
+        sp["place"] = place_near_date(lines)
     sp["place"] = tidy_place(sp["place"])
     m_own = re.match(r"\s*(\d+)", sp["owners"] or "")
     if m_own:
@@ -650,7 +670,7 @@ def item_data(sess, key, url):
     if re.fullmatch(r"[\d\s.,]+", mil or ""):
         sp["mileage"] = fmt_num(mil) + " կմ"
 
-    phone = find_phone(region, text)
+    phone = find_phone(page, text)
     photos = collect_photos(page, src)
 
     seller, seller_ads, seller_bio = find_seller(name, lines)
@@ -680,15 +700,15 @@ def item_data(sess, key, url):
             "date_str": date_str, "place": sp["place"], "place_raw": sp["place"],
             "options": strip_links(opts), "url": url, "site": name,
             "brand": sp["brand"], "customs": sp["customs"], "owners": sp["owners"],
-            "model": sp["model"], "volume": sp["volume"],
-            "brand_show": "" if (sp["brand"] and sp["brand"].lower() in title.lower()) else sp["brand"],
+            "model": sp["model"], "volume": sp["volume"], "gas": sp["gas"], "docs": sp["docs"],
+            "brand_show": "" if (sp["brand"] and short_brand(sp["brand"]).lower() in title.lower()) else short_brand(sp["brand"]),
             "model_show": "" if (sp["model"] and sp["model"].lower() in title.lower()) else sp["model"],
             "seller": seller, "seller_ads": seller_ads}
 
 def to_armenian(sess, d):
     for k in ("title", "mileage", "body", "fuel", "gear", "wheel", "color",
               "drive", "year", "state", "modif", "salon", "place", "customs", "owners",
-              "volume", "brand_show", "model_show"):
+              "volume", "brand_show", "model_show", "gas", "docs"):
         if d.get(k):
             d[k] = to_hy(sess, d[k])
     for k in ("options", "desc"):
@@ -733,6 +753,10 @@ FUEL_TAGS = (("бензин", "#բենզին"), ("բենզին", "#բենզին"
              ("газ", "#գազ"), ("գազ", "#գազ"))
 NOT_A_BRAND = SITE_WORDS | {"meqena", "mekena", "mashin", "car", "cars", "auto", "avto", "sale"}
 
+def short_brand(b):
+    m = re.search(r"\(([^)]+)\)", b or "")
+    return m.group(1).strip() if m else (b or "").strip()
+
 def clean_tag(x):
     return re.sub(r"[^0-9A-Za-z\u0531-\u058FА-Яа-яЁё]", "", x or "")
 
@@ -745,7 +769,7 @@ def hashtags(d):
             out.append(t)
 
     title = d.get("title_raw") or d.get("title") or ""
-    brand = (d.get("brand") or "").strip()
+    brand = short_brand(d.get("brand") or "")
     model = (d.get("model") or "").strip()
     if not brand:                                    # марка из названия: слова латиницей
         toks = [re.sub(r"[^0-9A-Za-z]", "", w) for w in re.split(r"[\s,]+", title) if re.search(r"[A-Za-z]", w)]
@@ -758,6 +782,7 @@ def hashtags(d):
                 model = rest[0]
     if brand and brand.lower() not in NOT_A_BRAND:
         add("#" + clean_tag(brand))
+    model = re.sub(r"^\d+\s+(?=\S)", "", model)          # «2121 Niva» -> «Niva»
     if model:
         add("#" + clean_tag(model))
     body = (d.get("body_raw") or d.get("body") or "").lower()
@@ -799,7 +824,8 @@ def make_caption(sess, d):
                        ("Շարժիչ", "fuel"), ("Շարժիչի ծավալ", "volume"),
                        ("Փոխանցման տուփ", "gear"), ("Քարշակ", "drive"), ("Ղեկ", "wheel"),
                        ("Գույն", "color"), ("Վիճակ", "state"), ("Մոդիֆիկացիա", "modif"),
-                       ("Սրահ", "salon"), ("Մաքսազերծում", "customs")):
+                       ("Սրահ", "salon"), ("Գազի սարքավորում", "gas"),
+                       ("Մաքսազերծում", "customs"), ("Փաստաթղթեր", "docs")):
         if d.get(key):
             spec_l.append(f"• {label}: {d[key]}")
     if spec_l:
