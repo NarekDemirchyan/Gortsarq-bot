@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """
 ԱԼԻՔ   ՝ jobs  («Աշխատանք Հայաստանում | Գործ կա»)
-ԿԱՅՔԵՐ ՝ job.am + jobfinder.am
+ԿԱՅՔԵՐ ՝ job.am + jobfinder.am + staff.am
 ՖԱՅԼ   ՝ job.py | state՝ state-job.json | secrets՝ TELEGRAM_TOKEN, JOB_CHANNEL
 
 Հերթի կանոնները՝
   * հերթում առավելագույնը QUEUE_MAX (400) հայտարարություն
-  * հերթը լրացվում է մեկ ու մեջ՝ 1 job.am, 1 jobfinder, 1 job.am ...
+  * հերթը լրացվում է հերթով՝ job.am → jobfinder → staff.am → job.am ...
   * հերթում հայտարարությունը վերջում պարտադիր հրապարակվում է (ոչ մի ստուգումով դուրս չի գալիս)
   * եթե հերթը լիքն է, հանվում է ամենահինը (հերթի սկզբինը), նորը գնում է պոչ
   * եթե Telegram-ը չընդունեց, նոր փորձ չկա, հայտարարությունը հեռացվում է
@@ -23,6 +23,7 @@ STATE   = "state-job.json"
 BASE    = "https://job.am"
 SITEMAP = "https://job.am/sitemap/jobs.xml"
 BASE2   = "https://jobfinder.am"
+BASE3   = "https://staff.am"
 
 TZ_OFFSET  = 4          # Երևան (UTC+4)
 HOUR_FROM  = 8          # հրապարակումը սկսվում է 08:00
@@ -33,6 +34,12 @@ QUEUE_MAX       = 400   # հերթի առաստաղ
 COLLECT_SECONDS = 240   # մեկ գործարկման ընթացքում հավաքելու ժամանակի սահման
 MAX_FAILS       = 3     # մեկ գործարկման ընթացքում առավելագույնը այսքան ձախողված հայտարարություն կհեռացվի
 JF_PAGES        = 12
+STAFF_PAGES     = 8     # staff.am-ի ցանկի էջերի քանակը (մոտ 50 հայտարարություն էջում)
+STAFF_LANG      = ""    # "" = անգլերեն էջ (կառուցվածքը ստուգված է), "/am" = հայերեն էջ
+
+SITES = ("am", "jf", "st")                       # հրապարակման հերթականությունը
+SITE_HOST = {"am": "job.am", "jf": "jobfinder.am", "st": "staff.am"}
+SITE_NAME = {"am": "job.am", "jf": "jobfinder", "st": "staff.am"}
 
 # ԶՐՈՅԱՑՈՒՄ՝ այս թիվը փոխելիս state-ը (հերթը, բոլոր ID-ները) ամբողջությամբ մաքրվում է
 STATE_VER = 20
@@ -51,7 +58,9 @@ LIMIT  = 4000           # Telegram-ի սահմանը 4096 է
 BULLET = "🔺"
 
 DRY  = False            # test ռեժիմում state-ը չի պահպանվում
-FLAG = {"429": False}   # եթե կայքը 429 տվեց, այս գործարկման հավաքումը կանգնում է
+BLOCKED = set()         # կայքեր, որոնք այս գործարկման ընթացքում արգելափակեցին (429/403/խափանում)
+FAILS = {}              # անընդմեջ ձախողումների հաշվիչ ըստ կայքի
+MAX_HOST_FAILS = 5
 STATS = {}
 
 HDRS = {
@@ -171,26 +180,41 @@ def publish_window():
 def bump(key):
     STATS[key] = STATS.get(key, 0) + 1
 
+def host_of(url):
+    return url.split("/")[2] if "//" in url else url
+
 def get(sess, url):
+    host = host_of(url)
+    if host in BLOCKED:
+        return ""
+    soft = False                            # 404/410՝ հայտարարությունը ջնջվել է, կայքի խնդիր չէ
     for attempt in range(TRIES_429):
         try:
             r = sess.get(url, headers=HDRS, timeout=45)
             if r.status_code == 200 and len(r.text) > 2000:
+                FAILS[host] = 0
                 return r.text
             if r.status_code == 429:
                 if attempt < TRIES_429 - 1:
                     print("  պատասխան 429, սպասում", WAIT_429 * (attempt + 1), "վրկ |", url)
                     time.sleep(WAIT_429 * (attempt + 1))
                     continue
-                FLAG["429"] = True
-                print("  պատասխան 429, այս գործարկման հավաքումը կանգնում է")
+                BLOCKED.add(host)
+                print("  պատասխան 429, %s-ը այս գործարկման ընթացքում կանգնեցվեց" % host)
                 break
-            if r.status_code not in (404, 410):
+            if r.status_code in (404, 410):
+                soft = True
+            else:
                 print("  պատասխան", r.status_code, url)
             break
         except Exception as e:
             print("  ցանցի սխալ", type(e).__name__, url)
             time.sleep(3)
+    if not soft and host not in BLOCKED:
+        FAILS[host] = FAILS.get(host, 0) + 1
+        if FAILS[host] >= MAX_HOST_FAILS:
+            BLOCKED.add(host)
+            print("  %s-ը անընդմեջ %d անգամ չբացվեց, այս գործարկման ընթացքում կանգնեցվեց" % (host, FAILS[host]))
     print("  չկարդացվեց |", url)
     return ""
 
@@ -276,7 +300,7 @@ def title_of(html_text, tags=("h1",)):
     return ""
 
 # Կայքերի սեփական համարները (footer-ում են), որոնք երբեք հայտարարության համար չեն
-SITE_PHONES = ("+374 94 211 012",)
+SITE_PHONES = ("+374 94 211 012", "+374 11 900 901", "+374 43 901 900")
 
 def core_html(h):
     """Հայտարարության HTML-ը մինչև footer-ը և «Նմանատիպ աշխատանքներ» բաժինը,
@@ -752,11 +776,211 @@ def parse_jf(html_text, pid):
     }
 
 
+# ---------------------------------------------------------------- staff.am
+
+STAFF_LINK = re.compile(r"""href=["'](?:https?://(?:www\.)?staff\.am)?/(?:en/|am/|ru/)?jobs/([a-z0-9\-]+/[a-z0-9\-]+)["']""", re.I)
+
+MONTHS = {
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6, "july": 7,
+    "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+    "հունվար": 1, "փետրվար": 2, "մարտ": 3, "ապրիլ": 4, "մայիս": 5, "հունիս": 6, "հուլիս": 7,
+    "օգոստոս": 8, "սեպտեմբեր": 9, "հոկտեմբեր": 10, "նոյեմբեր": 11, "դեկտեմբեր": 12,
+    "января": 1, "февраля": 2, "марта": 3, "апреля": 4, "мая": 5, "июня": 6, "июля": 7,
+    "августа": 8, "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12,
+}
+CITIES = {
+    "yerevan": "Երևան", "երևան": "Երևան", "ереван": "Երևան", "gyumri": "Գյումրի",
+    "vanadzor": "Վանաձոր", "abovyan": "Աբովյան", "kapan": "Կապան", "arinj": "Առինջ",
+    "yeghegnadzor": "Եղեգնաձոր", "dilijan": "Դիլիջան", "vagharshapat": "Վաղարշապատ",
+    "hrazdan": "Հրազդան", "sevan": "Սևան", "ijevan": "Իջևան", "armavir": "Արմավիր",
+    "artashat": "Արտաշատ", "masis": "Մասիս", "charentsavan": "Չարենցավան", "gavar": "Գավառ",
+    "goris": "Գորիս", "alaverdi": "Ալավերդի", "stepanavan": "Ստեփանավան", "tashir": "Տաշիր",
+    "ashtarak": "Աշտարակ", "yeghvard": "Եղվարդ", "eghvard": "Եղվարդ", "gyumri ": "Գյումրի",
+}
+STAFF_TYPES = (("full time", "Լրիվ դրույք"), ("part time", "Ոչ լրիվ դրույք"),
+               ("internship", "Պրակտիկա"), ("remote", "Հեռավար"))
+STAFF_LEVELS = (("c level", "Ղեկավար մակարդակ"), ("mid level", "Միջին"), ("senior", "Ավագ"),
+                ("junior", "Կրտսեր"), ("student", "Ուսանող"))
+STAFF_CATS = {
+    "sales-management": "Վաճառք", "banking": "Բանկային գործ", "procurement": "Գնումներ, Լոգիստիկա",
+    "bookkeeping": "Հաշվապահություն", "legal": "Իրավաբանություն", "office-work": "Գրասենյակային աշխատանք",
+    "tourism": "Զբոսաշրջություն", "education-training": "Կրթություն", "healthcare": "Առողջապահություն",
+    "software-development": "ՏՏ", "other-it": "ՏՏ", "network": "ՏՏ", "network-admin": "ՏՏ",
+    "it-support": "ՏՏ", "quality-assurance": "ՏՏ", "ai": "ՏՏ", "audit": "Աուդիտ",
+    "finance-management": "Ֆինանսներ", "gaming-betting": "Խաղային ոլորտ",
+    "project-management": "Նախագծերի կառավարում", "other-services": "Այլ ոլորտներ",
+    "business": "Բիզնես վերլուծություն",
+}
+# Բաժինների վերնագրեր (անգլերեն և հայերեն)։ SKIP՝ բաց է թողնվում, STOP՝ ավարտ
+STAFF_HEADS = {
+    "job description": "Նկարագրություն", "description": "Նկարագրություն",
+    "աշխատանքի նկարագրություն": "Նկարագրություն", "աշխատանքի նկարագրությունը": "Նկարագրություն",
+    "job responsibilities": "Պարտականություններ", "responsibilities": "Պարտականություններ",
+    "աշխատանքային պարտականություններ": "Պարտականություններ", "պարտականություններ": "Պարտականություններ",
+    "required qualifications": "Պահանջներ", "requirements": "Պահանջներ", "qualifications": "Պահանջներ",
+    "պահանջվող որակավորումներ": "Պահանջներ", "պահանջներ": "Պահանջներ", "պահանջվող հմտություններ": "Պահանջներ",
+    "additional information": "Հավելյալ նշումներ", "additional notes": "Հավելյալ նշումներ",
+    "լրացուցիչ տեղեկություններ": "Հավելյալ նշումներ", "լրացուցիչ տեղեկատվություն": "Հավելյալ նշումներ",
+    "հավելյալ նշումներ": "Հավելյալ նշումներ",
+    "benefits": "Առավելություններ", "what we offer": "Առավելություններ",
+    "առավելություններ": "Առավելություններ", "ինչ ենք առաջարկում": "Առավելություններ",
+    "required candidate level": "SKIP", "professional skills": "SKIP", "personal skills": "SKIP",
+    "salary": "SKIP", "premium tools": "SKIP", "few more jobs you will love": "SKIP",
+    "you might also want to check": "SKIP", "photo gallery": "SKIP",
+    "մասնագիտական հմտություններ": "SKIP", "անձնական հմտություններ": "SKIP", "աշխատավարձ": "SKIP",
+    "apply now": "STOP", "contacts": "STOP", "contact details": "STOP", "similar jobs": "STOP",
+    "դիմել": "STOP", "կոնտակտներ": "STOP", "կոնտակտային տվյալներ": "STOP", "նմանատիպ աշխատանքներ": "STOP",
+}
+STAFF_SKIP_PREFIX = ("required candidate level", "professional skills", "personal skills", "premium tools")
+
+def staff_deadline(t):
+    for m in re.finditer(r"(\d{1,2})\s+([^\W\d_]{3,12})\s+(\d{4})", t):
+        mon = MONTHS.get(m.group(2).lower())
+        if mon:
+            return "%02d.%02d.%s" % (int(m.group(1)), mon, m.group(3))
+    return ""
+
+def staff_head(line):
+    key = " ".join(line.lower().split()).strip(" :")
+    act = STAFF_HEADS.get(key)
+    if act:
+        return act
+    if any(key.startswith(p) for p in STAFF_SKIP_PREFIX):
+        return "SKIP"
+    return None
+
+def staff_salary(lines):
+    for i, x in enumerate(lines):
+        if staff_head(x) == "SKIP" and x.lower().strip(" :") in ("salary", "աշխատավարձ") and i + 1 < len(lines):
+            nums = []
+            for g in re.findall(r"\d[\d\s,.]*", lines[i + 1]):
+                digits = re.sub(r"\D", "", g)
+                if digits:
+                    nums.append(int(digits))
+            nums = [n for n in nums if n > 0]
+            if nums:
+                return "-".join("{:,}".format(n) for n in nums[:2])
+    return ""
+
+def parse_staff(html_text, sid):
+    t = text_of(html_text)
+    title = title_of(html_text, ("h1",))
+
+    company = ""
+    for m in re.finditer(r'(?is)<a[^>]+href="[^"]*?/company/[^"]*"[^>]*>(.*?)</a>', html_text):
+        cand = clean(text_of(m.group(1)))
+        if cand:
+            company = cand
+            break
+
+    lines = [clean(x) for x in t.split("\n")]
+    lines = [x for x in lines if x]
+    start = next((i for i, x in enumerate(lines) if title and x == title), -1)
+    head_lines = lines[start + 1:start + 30] if start >= 0 else []
+    head_text = " ".join(head_lines).lower()
+
+    place = ""
+    for x in head_lines[:12]:
+        low = re.sub(r"\s*\(.*?\)\s*$", "", x).strip().lower()
+        if low in CITIES:
+            place = CITIES[low] + (" (հեռավար)" if "remote" in x.lower() else "")
+            break
+    typ = next((v for k, v in STAFF_TYPES if k in head_text), "")
+    exp = next((v for k, v in STAFF_LEVELS if k in head_text), "")
+    ind = STAFF_CATS.get(sid.split("/")[0], "")
+
+    sections, cur, started, all_items = [], None, False, []
+    for i, line in enumerate(lines):
+        if i <= start:
+            continue
+        act = staff_head(line)
+        if act == "STOP":
+            if started:
+                break
+            cur = None
+            continue
+        if act == "SKIP":
+            cur = None
+            continue
+        if act:
+            cur = next((sec for sec in sections if sec[0] == act), None)
+            if cur is None:
+                cur = [act, []]
+                sections.append(cur)
+            continue
+        if cur is None:
+            continue
+        it = clean(line.lstrip("-–•—🔺 "))
+        if not it or len(it) < 3:
+            continue
+        all_items.append(it)
+        if ARM.search(it):
+            add_item(cur, it)
+            started = True
+
+    limits = {"Նկարագրություն": 4, "Պարտականություններ": 12, "Պահանջներ": 12,
+              "Առավելություններ": 10, "Հավելյալ նշումներ": 8}
+    clean_sections = []
+    for name, items in sections:
+        uniq = []
+        for it in items:
+            if it not in uniq and not boiler(it):
+                uniq.append(it)
+        uniq = uniq[:limits.get(name, 8)]
+        if uniq:
+            clean_sections.append((name, uniq))
+
+    return {
+        "id": sid,
+        "title": title[:90],
+        "company": company[:70],
+        "place": place[:70],
+        "salary": staff_salary(lines)[:60],
+        "type": typ[:50],
+        "sched": "",
+        "exp": exp[:50],
+        "ind": ind[:90],
+        "deadline": staff_deadline(" ".join(lines[:60])),
+        "phones": phones_of(core_html(html_text), t),
+        "sections": clean_sections,
+        "tags": tags_of(title, ind),
+        "hy": is_armenian(title, " ".join(all_items)),
+    }
+
+def staff_listing(sess, st, have):
+    """staff.am. ցանկը էջ առ էջ (նորերը առաջինը), վերադարձնում է ամենահինից դեպի նորը"""
+    ids = []
+    for page in range(1, STAFF_PAGES + 1):
+        url = BASE3 + "/jobs" if page == 1 else BASE3 + "/jobs?page=%d" % page
+        h = get(sess, url)
+        if not h:
+            print("  staff.am էջ", page, "չբացվեց")
+            break
+        page_ids = []
+        for x in STAFF_LINK.findall(h):
+            x = x.lower()
+            if x not in page_ids and x not in ids:
+                page_ids.append(x)
+        fresh = [x for x in page_ids
+                 if x not in st["seen"] and x not in st["published"] and x not in have]
+        print("  staff էջ", page, "->", len(page_ids), "| նոր՝", len(fresh))
+        if not page_ids:
+            print("  staff՝ էջը դատարկ է կամ կրկնում է նախորդը, կանգ")
+            break
+        ids.extend(fresh)
+        if not fresh:
+            break
+        time.sleep(PAUSE)
+    ids.reverse()
+    print("staff՝ ստուգելու նոր", len(ids))
+    return ids
+
+
 # ---------------------------------------------------------------- state
 
 def fresh_state():
     return {"ver": STATE_VER, "queue": [], "seen": {}, "seen_at": {},
-            "published": {}, "fps": {}, "jam_list": [], "jf_list": [],
+            "published": {}, "fps": {}, "jam_list": [], "jf_list": [], "st_list": [],
             "turn": "am", "last_site": ""}
 
 def load():
@@ -860,15 +1084,16 @@ def jf_listing(sess, st, have):
     return ids
 
 def ensure_list(sess, st, site, have):
-    key = "jam_list" if site == "am" else "jf_list"
+    key = {"am": "jam_list", "jf": "jf_list", "st": "st_list"}[site]
     if not st[key]:
-        st[key] = listing(sess, st, have) if site == "am" else jf_listing(sess, st, have)
+        fn = {"am": listing, "jf": jf_listing, "st": staff_listing}[site]
+        st[key] = fn(sess, st, have)
     return st[key]
 
 
 # ---------------------------------------------------------------- հավաքում
 
-def accept(st, d, jid, site, qfp):
+def accept(st, d, jid, site, qfp, need_body=False):
     bad = ""
     if not d["title"]:
         bad = "վերնագիր չկա"
@@ -878,6 +1103,8 @@ def accept(st, d, jid, site, qfp):
         bad = "համար չկա"
     elif expired(d["deadline"]):
         bad = "ժամկետը լրացել է"
+    elif need_body and not d["sections"]:
+        bad = "բովանդակություն չկա"
     if bad:
         mark_seen(st, jid)
         bump("%s՝ %s" % (site, bad))
@@ -928,16 +1155,37 @@ def check_jf(sess, st, pid, qfp):
     time.sleep(PAUSE)
     return item
 
+def check_st(sess, st, sid, qfp):
+    if sid in st["seen"] or sid in st["published"]:
+        return None
+    h = get(sess, BASE3 + STAFF_LANG + "/jobs/" + sid)
+    if not h:
+        bump("st՝ չբացվեց")
+        return None
+    try:
+        d = parse_staff(h, sid)
+    except Exception as e:
+        print("  staff parse սխալ", sid, type(e).__name__)
+        mark_seen(st, sid)
+        bump("st՝ parse սխալ")
+        return None
+    item = accept(st, d, sid, "st", qfp, need_body=True)
+    time.sleep(PAUSE)
+    return item
+
 def next_item(sess, st, site, have, qfp, t0, budget):
     """Վերադարձնում է (հայտարարություն կամ None, այս կայքը սպառվել է՞)"""
+    check = {"am": check_am, "jf": check_jf, "st": check_st}[site]
     while True:
-        if time.time() - t0 >= budget or FLAG["429"]:
+        if time.time() - t0 >= budget:
             return None, False
+        if SITE_HOST[site] in BLOCKED:
+            return None, True               # այս գործարկման ընթացքում կայքը արգելափակված է
         lst = ensure_list(sess, st, site, have)
         if not lst:
             return None, True
         ident = lst.pop(0)
-        item = (check_am if site == "am" else check_jf)(sess, st, ident, qfp)
+        item = check(sess, st, ident, qfp)
         if item:
             return item, False
 
@@ -959,14 +1207,16 @@ def collect(sess, st, budget, max_new=None):
     have = {it["id"] for it in st["queue"]}
     qfp = {it.get("fp") for it in st["queue"]}
     exhausted, added = set(), 0
-    turn = st.get("turn", "am")
-    while time.time() - t0 < budget and not FLAG["429"]:
-        if len(exhausted) == 2:
+    turn = st.get("turn", SITES[0])
+    if turn not in SITES:
+        turn = SITES[0]
+    while time.time() - t0 < budget:
+        if len(exhausted) == len(SITES):
             break
         if max_new and added >= max_new:
             break
         site = turn
-        turn = "jf" if site == "am" else "am"
+        turn = SITES[(SITES.index(site) + 1) % len(SITES)]
         if site in exhausted:
             continue
         item, done = next_item(sess, st, site, have, qfp, t0, budget)
@@ -975,14 +1225,15 @@ def collect(sess, st, budget, max_new=None):
         if item:
             add_to_queue(st, item, have, qfp)
             added += 1
-            st["turn"] = turn               # հաջորդը՝ մյուս կայքից
+            st["turn"] = turn               # հաջորդը՝ հաջորդ կայքից
             save(st)
     save(st)
-    am_n = sum(1 for it in st["queue"] if it["site"] == "am")
-    jf_n = sum(1 for it in st["queue"] if it["site"] == "jf")
-    print("հերթագրված՝", added, "| հերթ:", len(st["queue"]),
-          "| job.am՝", am_n, "| jobfinder՝", jf_n,
-          "| մնացել է ստուգելու՝ am", len(st["jam_list"]), "jf", len(st["jf_list"]))
+    counts = " | ".join("%s՝ %d" % (SITE_NAME[x], sum(1 for it in st["queue"] if it["site"] == x))
+                        for x in SITES)
+    left = " ".join("%s %d" % (x, len(st[{"am": "jam_list", "jf": "jf_list", "st": "st_list"}[x]]))
+                    for x in SITES)
+    print("հերթագրված՝", added, "| հերթ:", len(st["queue"]), "|", counts,
+          "| մնացել է ստուգելու՝", left)
 
 
 # ---------------------------------------------------------------- հրապարակում
@@ -1002,13 +1253,15 @@ def send(sess, text):
         return False
 
 def pick(st):
-    """Մեկ ու մեջ. վերցնում է հերթի առաջին այն հայտարարությունը, որը նախորդ կայքից չէ։
-    Եթե մյուս կայքից հայտարարություն չկա, վերցնում է հերթի սկզբինը։"""
+    """Հերթով՝ job.am → jobfinder → staff.am → job.am ... Վերցնում է նախորդին հաջորդ կայքի
+    առաջին հայտարարությունը։ Եթե այդ կայքից հայտարարություն չկա, անցնում է հաջորդին։"""
     q = st["queue"]
     last = st.get("last_site")
-    if last:
+    start = (SITES.index(last) + 1) if last in SITES else 0
+    for k in range(len(SITES)):
+        site = SITES[(start + k) % len(SITES)]
         for i, it in enumerate(q):
-            if it.get("site") != last:
+            if it.get("site") == site:
                 return i
     return 0
 
