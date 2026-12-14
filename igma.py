@@ -6,14 +6,17 @@ igma.am -> Telegram («Բարախոլկա Երևան»).
  - էջը կարդացվում է UTF-8-ով, ուստի հայերենը չի վերածվում աղբի
  - «նմանատիպ հայտարարություններ» բլոկը կտրվում է
  - կետերով միայն կայքի աղյուսակն է
- - նոր «Թարմացվել է»-ով հայտարարությունը նորից մտնում է հերթ
+ - վաճառողի թարմացրած հայտարարությունը նորից մտնում է հերթի պոչը
  - առանց նկարի հայտարարությունը չի հրապարակվում
+ - հերթը հինից նորն է (գլխին՝ հինը, պոչում՝ նորը)
+ - վերջին 60 օրից հին հայտարարությունները չեն հրապարակվում
+ - հեռախոս կա՝ առանց «Связаться» կոճակի, չկա՝ կոճակով
+ - կրկնօրինակները զտվում են (վերնագիր + գին + ամսաթիվ)
 """
 import os
 import re
 import json
 import time
-import urllib.parse
 
 import requests
 
@@ -31,20 +34,23 @@ JINA_KEY = os.environ.get("JINA_KEY", "")
 
 SITE        = "igma"
 STATE       = "state-igma.json"
-QUEUE_MAX   = 3000
+QUEUE_MAX   = 8000
 FRESH_DAYS  = 60
 MAX_SECONDS = 300
-MAX_TRIES   = 3
+MAX_OPEN    = 40
 MAX_POSTS   = 1
 SEND_TRIES  = 2
 WATCH_K     = 20
-PAGES       = 20
+PAGES       = 60
+TOP_PAGES   = 2
 MAXP        = 9 * 1024 * 1024
 EXCLUDE_V   = 6
-RESET_V     = "reset_v5"
+RESET_V     = "reset_v6"
 
 BASE        = "https://igma.am"
 GROUP_BOOST = "https://t.me/boost/erevan03_baraxolka"
+
+HOLD = [False]
 
 HDRS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -129,6 +135,14 @@ def stamp_of(s):
     return (int(m.group(3)), int(m.group(2)), int(m.group(1)),
             int(m.group(4) or 0), int(m.group(5) or 0))
 
+def cutoff():
+    t = time.gmtime(time.time() + 4 * 3600 - FRESH_DAYS * 24 * 3600)
+    return (t.tm_year, t.tm_mon, t.tm_mday)
+
+def too_old(stamp):
+    s = stamp_of(stamp)
+    return s[0] != 0 and s[:3] < cutoff()
+
 def money(price):
     m = re.match(r"([\d\s.,]+)\s*(֏|\$|€)?", scrub(price))
     if not m:
@@ -140,13 +154,6 @@ def money(price):
 
 def today_str():
     return time.strftime("%d.%m.%Y", time.gmtime(time.time() + 4 * 3600))
-
-def last_days(n):
-    out = set()
-    base = time.time() + 4 * 3600
-    for k in range(n + 1):
-        out.add(time.strftime("%d.%m.%Y", time.gmtime(base - k * 24 * 3600)))
-    return out
 
 def good(text):
     if not text or len(text) < 1500:
@@ -247,38 +254,90 @@ def cats(sess, st):
     save(st)
     return found
 
+def list_url(cat, page):
+    url = "%s/listings?category=%s" % (BASE, cat)
+    if page > 1:
+        url += "&page=%d" % page
+    return url
+
+def scan_cat(sess, cat, page, last, deadline, found, edge):
+    """Անցնում է բաժնի էջերով (նորից դեպի հին)։
+    Վերադարձնում է (հաջորդ էջը, վիճակ)՝ 'done' | 'time' | 'fail'.
+    edge=True՝ ամեն էջի վերջին հայտարարությունը բացում է և եթե 60 օրից հին է՝ կանգ է առնում։"""
+    while page <= last:
+        if time.time() > deadline:
+            return page, "time"
+        md = fetch(sess, list_url(cat, page))
+        if not md:
+            return page, "fail"
+        md = cut_similar(md)
+        batch = []
+        for m in CARD_RE.finditer(md):
+            path = "/ads/" + m.group(3)
+            if path in found:
+                continue
+            tail = md[m.end():m.end() + 400]
+            pm = PRICE_RE.search(tail)
+            price = (" ".join(pm.group(1).split()) + " " + pm.group(2)) if pm else ""
+            found[path] = {"id": m.group(3), "path": path,
+                           "price": price, "photo": m.group(1) or "",
+                           "cat": cat, "date": ""}
+            batch.append(path)
+        print("[%s] էջ %d: նոր %d" % (cat, page, len(batch)))
+        if not batch:
+            return page, "done"
+        if edge:
+            d = None
+            try:
+                d = item_data(sess, batch[-1])
+            except Exception:
+                d = None
+            if d and too_old(d.get("stamp") or ""):
+                print("  [%s] 60 օրվա սահմանը հասավ" % cat)
+                return page + 1, "done"
+        page += 1
+        time.sleep(0.4)
+    return page, "done"
+
 def get_items(sess, st, deadline):
-    found = {}
-    for cat in cats(sess, st):
-        per_cat = 0
-        for page in range(1, PAGES + 1):
-            if time.time() > deadline:
-                return found
-            url = "%s/listings?category=%s" % (BASE, cat)
-            if page > 1:
-                url += "&page=%d" % page
-            md = fetch(sess, url)
-            if not md:
+    """-> ({բաժին: [հայտարարություններ նորից հին]}, 'crawl' | 'top')"""
+    crawl = st.setdefault("crawl", {"done": False, "pos": {}, "fail": {}})
+    crawl.setdefault("pos", {})
+    crawl.setdefault("fail", {})
+    cl = cats(sess, st)
+    by_cat = {}
+
+    if not crawl.get("done"):
+        for cat in cl:
+            pos = crawl["pos"].get(cat, 1)
+            if pos == 0:
+                continue
+            found = {}
+            nxt, state = scan_cat(sess, cat, pos, PAGES, deadline, found, True)
+            if state == "done":
+                crawl["pos"][cat] = 0
+                crawl["fail"][cat] = 0
+            elif state == "fail":
+                crawl["fail"][cat] = crawl["fail"].get(cat, 0) + 1
+                crawl["pos"][cat] = 0 if crawl["fail"][cat] >= 3 else nxt
+            else:
+                crawl["pos"][cat] = nxt
+                crawl["fail"][cat] = 0
+            by_cat[cat] = list(found.values())
+            if state == "time":
                 break
-            md = cut_similar(md)
-            n = 0
-            for m in CARD_RE.finditer(md):
-                path = "/ads/" + m.group(3)
-                if path in found:
-                    continue
-                tail = md[m.end():m.end() + 400]
-                pm = PRICE_RE.search(tail)
-                price = (" ".join(pm.group(1).split()) + " " + pm.group(2)) if pm else ""
-                found[path] = {"id": m.group(3), "path": path,
-                               "price": price, "photo": m.group(1) or "",
-                               "cat": cat, "date": ""}
-                n += 1
-            per_cat += n
-            print("[%s] էջ %d: նոր %d" % (cat, page, n))
-            if n == 0 or per_cat >= 2000:
-                break
-            time.sleep(0.4)
-    return found
+        if all(crawl["pos"].get(c, 1) == 0 for c in cl):
+            crawl["done"] = True
+            print("60 օրվա հավաքումը ավարտվեց")
+        return by_cat, "crawl"
+
+    for cat in cl:
+        if time.time() > deadline:
+            break
+        found = {}
+        scan_cat(sess, cat, 1, TOP_PAGES, deadline, found, False)
+        by_cat[cat] = list(found.values())
+    return by_cat, "top"
 
 def find_phone(md):
     for line in md.split("\n"):
@@ -508,6 +567,14 @@ def make_caption(sess, d):
 
     return "\n\n".join(out)[:1024] or ""
 
+def fp_key(d):
+    t = " ".join([d.get("title") or "", d.get("price") or "",
+                  d.get("date") or ""]).lower()
+    h = 0
+    for ch in " ".join(t.split()):
+        h = (h * 131 + ord(ch)) % 1000000007
+    return "fp%d" % h
+
 def tg_post(sess, method, data, files=None, timeout=60):
     for attempt in range(SEND_TRIES):
         try:
@@ -525,6 +592,13 @@ def tg_post(sess, method, data, files=None, timeout=60):
             time.sleep(3 * (attempt + 1))
     return None
 
+def make_markup(d):
+    rows = []
+    if not d.get("phone"):
+        rows.append([{"text": "Связаться", "url": d["url"]}])
+    rows.append([{"text": "☺️Поддержать группу", "url": GROUP_BOOST}])
+    return {"inline_keyboard": rows}
+
 def send(sess, d, caption):
     if not (d.get("photos") or []):
         print("  նկար չկա, չհրապարակված՝", d.get("url"))
@@ -540,10 +614,7 @@ def send(sess, d, caption):
         print("  նկարները չներբեռնվեցին, չհրապարակված՝", d.get("url"))
         return False
 
-    markup = {"inline_keyboard": [
-        [{"text": "Связаться", "url": d["url"]}],
-        [{"text": "☺️Поддержать группу", "url": GROUP_BOOST}],
-    ]}
+    markup = make_markup(d)
 
     if len(blobs) >= 2:
         files = {"p%d" % i: ("p%d.jpg" % i, b) for i, b in enumerate(blobs)}
@@ -561,7 +632,8 @@ def send(sess, d, caption):
                     mid = res[0]["message_id"]
             except Exception:
                 pass
-            payload = {"chat_id": CHAT_ID, "text": "Связаться с продавцом",
+            text = "☺️ Поддержать группу" if d.get("phone") else "Связаться с продавцом"
+            payload = {"chat_id": CHAT_ID, "text": text,
                        "reply_markup": json.dumps(markup)}
             if mid:
                 payload["reply_parameters"] = json.dumps({"message_id": mid})
@@ -581,7 +653,8 @@ def load():
             return json.load(open(STATE, encoding="utf-8"))
         except Exception as e:
             print("state-igma.json չի կարդացվում:", e)
-    return {"queue": [], "published": {}, "seen": {}, "watch": [], "watch_pos": 0}
+    return {"queue": [], "published": {}, "seen": {}, "fps": {},
+            "watch": [], "watch_pos": 0}
 
 def save(st):
     json.dump(st, open(STATE, "w", encoding="utf-8"), ensure_ascii=False)
@@ -608,6 +681,9 @@ def trim(st):
     if len(st["seen"]) > 50000:
         for k in list(st["seen"])[:20000]:
             st["seen"].pop(k, None)
+    if len(st["fps"]) > 20000:
+        for k in list(st["fps"])[:12000]:
+            st["fps"].pop(k, None)
     if len(st.get("watch") or []) > 5000:
         st["watch"] = st["watch"][-3000:]
 
@@ -623,6 +699,7 @@ def publish_one(sess, st, e, now):
 
     if not d:
         if not site_up(sess):
+            print("  կայքը չի բացվում, հայտարարությունը մնում է գլխին:", iid)
             return "hold"
         st["seen"][path] = True
         return "dropcard"
@@ -631,6 +708,11 @@ def publish_one(sess, st, e, now):
     stamp = d.get("stamp") or ""
     if prev and stamp_of(stamp) <= stamp_of(prev):
         return "skip"
+
+    if too_old(stamp):
+        st["seen"][path] = True
+        print("  60 օրից հին է, բաց թողնված՝", path, stamp)
+        return "drop"
 
     if not d.get("price") and e.get("price"):
         d["price"] = e["price"]
@@ -647,8 +729,15 @@ def publish_one(sess, st, e, now):
         st["seen"][path] = True
         return "drop"
 
+    k = fp_key(d)
+    if st["fps"].get(k):
+        st["seen"][path] = True
+        print("  կրկնօրինակ է, բաց թողնված՝", path)
+        return "skip"
+
     if send(sess, d, cap):
         st["published"][path] = stamp or today_str()
+        st["fps"][k] = d.get("date") or today_str()
         if path not in st["watch"]:
             st["watch"].append(path)
         led_add(SITE, iid, now)
@@ -657,20 +746,25 @@ def publish_one(sess, st, e, now):
     return "fail"
 
 def publish_phase(sess, st, now, limit=1):
-    done, tried = 0, 0
-    while st["queue"] and done < limit and tried < MAX_TRIES:
+    done, opened = 0, 0
+    while st["queue"] and done < limit and opened < MAX_OPEN:
         e = st["queue"].pop(0)
-        tried += 1
+        opened += 1
         res = publish_one(sess, st, e, now)
         if res == "ok":
             done += 1
             save(st)
         elif res in ("drop", "dropcard", "skip"):
-            save(st)
             continue
+        elif res == "fail":
+            st["seen"][e["path"]] = True
+            print("  ուղարկումը չստացվեց, հայտարարությունը հանվեց հերթից:", e["path"])
+            break
         else:
+            HOLD[0] = True
             st["queue"].insert(0, e)
             break
+    save(st)
     return done
 
 def recheck(sess, st, deadline):
@@ -711,19 +805,35 @@ def recheck(sess, st, deadline):
     save(st)
     return added
 
+def interleave(groups):
+    out = []
+    lists = [g for g in groups if g]
+    while lists:
+        nxt = []
+        for g in lists:
+            out.append(g.pop(0))
+            if g:
+                nxt.append(g)
+        lists = nxt
+    return out
+
 def main():
     st = load()
+    st.setdefault("queue", [])
     st.setdefault("published", {})
     st.setdefault("seen", {})
+    st.setdefault("fps", {})
     st.setdefault("watch", [])
     st.setdefault("watch_pos", 0)
     norm_queue(st)
 
     if not st.get(RESET_V):
         st["queue"] = []
+        st["seen"] = {}
+        st["crawl"] = {"done": False, "pos": {}, "fail": {}}
         st[RESET_V] = True
         save(st)
-        print("հերթը մաքրվեց")
+        print("հերթը մաքրվեց, 60 օրվա հավաքումը սկսվում է")
 
     sess = requests.Session()
     now = time.time()
@@ -732,29 +842,32 @@ def main():
     done = publish_phase(sess, st, now, MAX_POSTS)
     save(st)
 
-    items = get_items(sess, st, deadline)
-    print("всего найдено:", len(items))
+    if HOLD[0]:
+        print("կայքը չի բացվում, սկանավորումը բաց թողնվեց")
+        return done
+
+    by_cat, mode = get_items(sess, st, deadline)
+    print("ռեժիմ:", mode, "| բաժիններ:", len(by_cat))
 
     in_queue = set(x["path"] for x in st["queue"])
-    by_cat = {}
-    for path, it in items.items():
-        if path in st["seen"] or path in in_queue:
-            continue
-        if path in st["published"]:
-            continue
-        by_cat.setdefault(it.get("cat", ""), []).append(it)
-
-    fresh = []
-    order = list(by_cat)
-    i = 0
-    while order and any(by_cat[c] for c in order):
-        c = order[i % len(order)]
-        if by_cat[c]:
-            fresh.append(by_cat[c].pop(0))
-        i += 1
+    taken = set()
+    groups = []
+    for cat, lst in by_cat.items():
+        g = []
+        for it in reversed(lst):
+            p = it["path"]
+            if p in st["seen"] or p in st["published"] or p in in_queue or p in taken:
+                continue
+            taken.add(p)
+            g.append(it)
+        groups.append(g)
+    fresh = interleave(groups)
 
     if fresh:
-        st["queue"].extend(fresh)
+        if mode == "crawl":
+            st["queue"] = fresh + st["queue"]
+        else:
+            st["queue"].extend(fresh)
         print("новых в очередь:", len(fresh))
 
     trim(st)
