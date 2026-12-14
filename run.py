@@ -2,26 +2,25 @@
 """
 Запуск gortsarq.am / igma.am -> «Барахолка Երևան».
 
-Один запуск = один пост. Сайт выбирается по минуте запуска:
-  :15 и :45 — igma
-  :00 и :30 — gortsarq
-Если задан SITE (gortsarq | igma), он важнее.
+Один запуск = один пост. Сайты чередуются по четверти часа:
+  :00-:14 и :30-:44 — gortsarq
+  :15-:29 и :45-:59 — igma
+Если выбранный сайт ничего не опубликовал (сбой, пустая очередь),
+в этом же запуске пробуется второй сайт.
+Если задан SITE (gortsarq | igma), запускается только он.
 """
 import importlib
 import os
 import time
 
-MOD = "gortsarq"
 SITES = ("gortsarq", "igma")
 
-def pick():
+def order():
     env = (os.environ.get("SITE") or "").strip().lower()
     if env in SITES:
-        return env
-    for m in (14, 15, 16, 44, 45, 46):
-        if time.localtime().tm_min == m:
-            return "igma"
-    return MOD
+        return [env]
+    slot = time.gmtime().tm_min // 15
+    return ["gortsarq", "igma"] if slot % 2 == 0 else ["igma", "gortsarq"]
 
 def run(which):
     try:
@@ -32,8 +31,11 @@ def run(which):
         return 0
 
 def main():
-    which = pick()
-    print("запуск ->", which)
-    return run(which)
+    for which in order():
+        print("запуск ->", which)
+        if run(which) > 0:
+            return 1
+    print("ни один сайт ничего не опубликовал")
+    return 0
 
 main()
