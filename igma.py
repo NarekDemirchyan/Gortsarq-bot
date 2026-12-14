@@ -512,60 +512,102 @@ def headline(sess, d):
         return " ".join(t.split())[:90]
     return " ".join((t or alt).split())[:90]
 
+def pairify(lines):
+    """Կարճ տողերի շարքը (բանալի / արժեք) դարձնում է կետեր։ -> (տեքստ, կետեր)"""
+    def short(x):
+        return len(x) <= 45 and not x.endswith((".", "!", "?"))
+
+    def has_digit(x):
+        return bool(re.search(r"\d", x))
+
+    text, bullets = [], []
+    i, n = 0, len(lines)
+    while i < n:
+        j = i
+        while j < n and short(lines[j]):
+            j += 1
+        run = lines[i:j]
+        if len(run) >= 4:
+            best = None
+            for off in (0, 1):
+                pairs = [(run[k], run[k + 1]) for k in range(off, len(run) - 1, 2)]
+                lead = list(run[:off])
+                while pairs and not has_digit(pairs[0][1]):
+                    lead.extend(pairs.pop(0))
+                score = sum(1 for _, v in pairs if has_digit(v))
+                if best is None or score > best[0]:
+                    best = (score, pairs, lead)
+            score, pairs, lead = best
+            if pairs and score * 2 >= len(pairs):
+                keys = set(k.lower() for k, _ in pairs)
+                text.extend(lead)
+                for k, v in pairs:
+                    if v.lower() in keys:
+                        continue
+                    bullets.append("\u2022 %s: %s" % (k.rstrip(" :-"), v))
+                i = j
+                continue
+        text.append(lines[i])
+        i += 1
+    return text, bullets
+
 def make_caption(sess, d):
     head = clean(headline(sess, d))[:90]
-
-    blocks = []
-    if head:
-        blocks.append(head)
+    if junk(head):
+        head = ""
 
     meta = []
     if d.get("price"):
         p = money(d["price"])
         if p:
-            meta.append("Գին՝ " + p)
+            meta.append("Цена: " + p)
     if d.get("place"):
         pl = clean(translate(sess, d["place"]))
         if pl and pl.lower() != head.lower():
-            meta.append("Տեղ՝ " + pl[:60])
-    if meta:
-        blocks.append("\n".join(meta))
+            meta.append("Место: " + pl[:60])
 
     spec_lines = []
     for k, v in (d.get("specs") or [])[:5]:
         kk = clean(translate(sess, k))
         vv = clean(translate(sess, v))
-        if kk and vv:
-            spec_lines.append("• " + (kk + "՝ " + vv)[:80])
-    if spec_lines:
-        blocks.append("\n".join(spec_lines))
+        if kk and vv and not junk(kk) and not junk(vv):
+            spec_lines.append("\u2022 " + (kk + ": " + vv)[:80])
 
-    lines, total = [], 0
-    for raw in (d.get("desc") or "").split("\n"):
+    raw_lines = []
+    for raw in (d.get("desc") or "").split("\n")[:30]:
         s = clean(raw)
         if not s or junk(s) or (head and s == head):
             continue
         if not has_cyr(s):
             s = clean(translate(sess, s))
-        if not s:
+        if not s or junk(s):
             continue
-        if len(lines) >= 8 or total + len(s) > 700:
+        raw_lines.append(s)
+
+    text, bullets = pairify(raw_lines)
+    spec_lines = (spec_lines + [b for b in bullets if not junk(b)])[:10]
+
+    desc_out, total = [], 0
+    for s in text:
+        if len(desc_out) >= 8 or total + len(s) > 700:
             break
-        lines.append(s)
+        desc_out.append(s)
         total += len(s)
-    if lines:
-        blocks.append("\n".join(lines))
 
-    if d.get("phone"):
-        blocks.append("Հեռախոս՝ " + d["phone"])
+    phone = ["Телефон: " + d["phone"]] if d.get("phone") else []
+    blocks = [[head] if head else [], meta, spec_lines, desc_out, phone]
 
-    out = []
-    for b in blocks:
-        b = "\n".join(l for l in b.split("\n") if l.strip() and not junk(l))
-        if b.strip():
-            out.append(b.strip())
+    def join():
+        return "\n\n".join("\n".join(b) for b in blocks if b)
 
-    return "\n\n".join(out)[:1024] or ""
+    out = join()
+    while len(out) > 1024 and (desc_out or spec_lines):
+        if desc_out:
+            desc_out.pop()
+        else:
+            spec_lines.pop()
+        out = join()
+    return out[:1024]
 
 def fp_key(d):
     t = " ".join([d.get("title") or "", d.get("price") or "",
