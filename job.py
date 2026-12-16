@@ -51,6 +51,12 @@ SEEN_DAYS = 35          # մերժված/հեռացված ID-ները չեն ս�
 KEEP_DAYS = 60          # հրապարակվածների ID-ները և մատնահետքերը պահվում են այսքան օր
 
 PAUSE     = 2.5
+
+# Նմանատիպ հայտարարությունները իրար հետևից չհրապարակելու կանոններ
+AVOID_COMPANY = 6       # նույն ընկերությունը չի կրկնվում վերջին 6 հրապարակվածների մեջ
+AVOID_TITLE   = 3       # նույն վերնագրի առաջին բառը («Ոսկերիչ ...») չի կրկնվում վերջին 3-ի մեջ
+MAX_SAME_IND  = 2       # նույն ոլորտից իրար հետևից առավելագույնը 2
+RECENT_KEEP   = 10
 WAIT_429  = 20
 TRIES_429 = 2
 
@@ -981,7 +987,7 @@ def staff_listing(sess, st, have):
 def fresh_state():
     return {"ver": STATE_VER, "queue": [], "seen": {}, "seen_at": {},
             "published": {}, "fps": {}, "jam_list": [], "jf_list": [], "st_list": [],
-            "turn": "am", "last_site": ""}
+            "turn": "am", "last_site": "", "recent": []}
 
 def load():
     try:
@@ -1051,10 +1057,10 @@ def listing(sess, st, have):
         jid = path.rstrip("/").split("-")[-1]
         if jid in st["seen"] or jid in st["published"] or jid in have:
             continue
-        rows.append((mod, path))
+        rows.append((mod, int(jid) if jid.isdigit() else 0, path))
     rows.sort()
     print("sitemap՝ ստուգելու նոր", len(rows), "(ընդհանուր 30 օրվա մեջ՝", len(dup), ")")
-    return [p for _, p in rows]
+    return [r[2] for r in rows]
 
 def jf_listing(sess, st, have):
     """jobfinder. ցանկը էջ առ էջ, վերադարձնում է ամենահինից դեպի նորը"""
@@ -1093,6 +1099,31 @@ def ensure_list(sess, st, site, have):
 
 # ---------------------------------------------------------------- հավաքում
 
+def norm_key(s):
+    return re.sub(r"[^\w]+", " ", (s or "").lower()).strip()
+
+def title_key(title):
+    words = re.findall(r"[^\W\d_]+", (title or "").lower())
+    return words[0] if words and len(words[0]) >= 4 else ""
+
+def ind_key(ind):
+    first = re.split(r"[,;/]", ind or "")[0].strip().lower()
+    return "բանկ" if "բանկ" in first else first
+
+def item_info(it):
+    """(ընկերություն, ոլորտ, վերնագրի առաջին բառ)։ Նոր հայտարարություններում պահված է,
+    հներում վերցվում է տեքստից"""
+    if "co" in it:
+        return it["co"], it["ind"], it["tk"]
+    lines = [re.sub(r"<[^>]+>", "", x) for x in it.get("text", "").split("\n")]
+    title = lines[0] if lines else ""
+    co = lines[1] if len(lines) > 1 and lines[1] and not lines[1].startswith("•") else ""
+    ind = ""
+    for x in lines:
+        if x.startswith("• Ոլորտ՝"):
+            ind = x.split("՝", 1)[1].strip()
+    return norm_key(co), ind_key(ind), title_key(title)
+
 def accept(st, d, jid, site, qfp, need_body=False):
     bad = ""
     if not d["title"]:
@@ -1111,12 +1142,17 @@ def accept(st, d, jid, site, qfp, need_body=False):
         return None
     text = make_caption(d)
     fp = fp_of(text)
-    if st["fps"].get(fp) or fp in qfp:
+    co = norm_key(d["company"])
+    # Նույն աշխատանքը տարբեր կայքերում՝ նույն վերնագիր + ընկերություն + վայր
+    # (տարբեր վայրերի մասնաճյուղերը տարբեր հայտարարություններ են և չեն մերժվում)
+    tc = ("tc:%s|%s|%s" % (norm_key(d["title"]), co, norm_key(d["place"]))) if (co and d["place"]) else ""
+    if st["fps"].get(fp) or fp in qfp or (tc and (st["fps"].get(tc) or tc in qfp)):
         mark_seen(st, jid)
         bump("%s՝ կրկնություն" % site)
         return None
     bump("%s՝ ընդունվեց" % site)
-    return {"id": jid, "site": site, "text": text, "fp": fp}
+    return {"id": jid, "site": site, "text": text, "fp": fp, "tc": tc,
+            "co": co, "ind": ind_key(d["ind"]), "tk": title_key(d["title"])}
 
 def check_am(sess, st, path, qfp):
     jid = path.rstrip("/").split("-")[-1]
@@ -1195,17 +1231,20 @@ def add_to_queue(st, item, have, qfp):
         old = q.pop(0)                      # ամենահինը՝ հերթի սկզբինը
         have.discard(old["id"])
         qfp.discard(old.get("fp"))
+        qfp.discard(old.get("tc"))
         mark_seen(st, old["id"])
         bump("հերթը լիքն է՝ հեռացվեց ամենահինը")
         print("  հերթը լիքն է, հեռացվեց ամենահինը՝", old["id"], old["site"])
     q.append(item)                          # նորը՝ պոչ
     have.add(item["id"])
     qfp.add(item["fp"])
+    if item.get("tc"):
+        qfp.add(item["tc"])
 
 def collect(sess, st, budget, max_new=None):
     t0 = time.time()
     have = {it["id"] for it in st["queue"]}
-    qfp = {it.get("fp") for it in st["queue"]}
+    qfp = {it.get("fp") for it in st["queue"]} | {it.get("tc") for it in st["queue"] if it.get("tc")}
     exhausted, added = set(), 0
     turn = st.get("turn", SITES[0])
     if turn not in SITES:
@@ -1252,14 +1291,32 @@ def send(sess, text):
         print("telegram սխալ", type(e).__name__)
         return False
 
+def conflict(info, recent):
+    """Նման է արդյո՞ք հայտարարությունը վերջերս հրապարակվածներին"""
+    co, ind, tk = info
+    if co and any(r.get("co") == co for r in recent[-AVOID_COMPANY:]):
+        return True
+    last = recent[-MAX_SAME_IND:]
+    if ind and len(last) == MAX_SAME_IND and all(r.get("ind") == ind for r in last):
+        return True
+    if tk and any(r.get("tk") == tk for r in recent[-AVOID_TITLE:]):
+        return True
+    return False
+
 def pick(st):
-    """Հերթով՝ job.am → jobfinder → staff.am → job.am ... Վերցնում է նախորդին հաջորդ կայքի
-    առաջին հայտարարությունը։ Եթե այդ կայքից հայտարարություն չկա, անցնում է հաջորդին։"""
+    """Կայքերը հերթով՝ job.am → jobfinder → staff.am → job.am ... Կայքի ներսում վերցվում է հերթի
+    առաջին այն հայտարարությունը, որը նման չէ վերջերս հրապարակվածներին (նույն ընկերություն,
+    նույն ոլորտից երեք իրար հետևից, նույն վերնագիր)։ Եթե բոլորը նման են, վերցվում է սովորականը։"""
     q = st["queue"]
     last = st.get("last_site")
+    recent = st.get("recent", [])
     start = (SITES.index(last) + 1) if last in SITES else 0
-    for k in range(len(SITES)):
-        site = SITES[(start + k) % len(SITES)]
+    order = [SITES[(start + k) % len(SITES)] for k in range(len(SITES))]
+    for site in order:
+        for i, it in enumerate(q):
+            if it.get("site") == site and not conflict(item_info(it), recent):
+                return i
+    for site in order:
         for i, it in enumerate(q):
             if it.get("site") == site:
                 return i
@@ -1273,6 +1330,10 @@ def publish(sess, st):
             now = time.time()
             st["published"][item["id"]] = now
             st["fps"][item.get("fp") or fp_of(item["text"])] = now
+            if item.get("tc"):
+                st["fps"][item["tc"]] = now
+            co, ind, tk = item_info(item)
+            st["recent"] = (st.get("recent", []) + [{"co": co, "ind": ind, "tk": tk}])[-RECENT_KEEP:]
             st["last_site"] = item["site"]
             save(st)
             print("հրապարակված՝", item["id"], item["site"])
