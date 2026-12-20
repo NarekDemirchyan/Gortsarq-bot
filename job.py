@@ -9,7 +9,8 @@
   * հերթը լրացվում է հերթով՝ job.am → jobfinder → staff.am → job.am ...
   * հերթում հայտարարությունը վերջում պարտադիր հրապարակվում է (ոչ մի ստուգումով դուրս չի գալիս)
   * եթե հերթը լիքն է, հանվում է ամենահինը (հերթի սկզբինը), նորը գնում է պոչ
-  * եթե Telegram-ը չընդունեց, նոր փորձ չկա, հայտարարությունը հեռացվում է
+  * եթե Telegram-ը չընդունեց հենց այդ գրառումը (HTML սխալ), նոր փորձ չկա, հայտարարությունը հեռացվում է
+  * եթե Telegram-ի ընդհանուր սխալ է (token, իրավունք, չաթ, սահմանափակում, ցանց), հայտարարությունը մնում է հերթում
   * եթե մի կայքում նոր հայտարարություն չկա, հրապարակվում է մյուսից
 """
 import os, re, sys, json, html, time
@@ -36,6 +37,8 @@ MAX_FAILS       = 3     # մեկ գործարկման ընթացքում առա�
 JF_PAGES        = 12
 STAFF_PAGES     = 8     # staff.am-ի ցանկի էջերի քանակը (մոտ 50 հայտարարություն էջում)
 STAFF_LANG      = ""    # "" = անգլերեն էջ (կառուցվածքը ստուգված է), "/am" = հայերեն էջ
+JF_MIN_PAGES    = 2     # ցանկի առնվազն այսքան էջ է ստուգվում, եթե նույնիսկ առաջինում նոր հայտարարություն չկա
+STAFF_MIN_PAGES = 3     # (staff.am-ի ցանկը միշտ չէ, որ ըստ ամսաթվի է)
 
 SITES = ("am", "jf", "st")                       # հրապարակման հերթականությունը
 SITE_HOST = {"am": "job.am", "jf": "jobfinder.am", "st": "staff.am"}
@@ -62,6 +65,10 @@ TRIES_429 = 2
 
 LIMIT  = 4000           # Telegram-ի սահմանը 4096 է
 BULLET = "🔺"
+
+# Telegram-ի այն սխալները, որոնք հենց այս գրառման մեջ են (հայտարարությունը հեռացվում է)։
+# Մնացած բոլոր սխալների դեպքում (token, իրավունք, չաթ, սահմանափակում, ցանց) հայտարարությունը մնում է հերթում
+ITEM_ERRORS = ("parse entities", "too long", "text is empty", "entity", "unsupported start tag", "can't find end")
 
 DRY  = False            # test ռեժիմում state-ը չի պահպանվում
 BLOCKED = set()         # կայքեր, որոնք այս գործարկման ընթացքում արգելափակեցին (429/403/խափանում)
@@ -974,7 +981,7 @@ def staff_listing(sess, st, have):
             print("  staff՝ էջը դատարկ է կամ կրկնում է նախորդը, կանգ")
             break
         ids.extend(fresh)
-        if not fresh:
+        if not fresh and page >= STAFF_MIN_PAGES:
             break
         time.sleep(PAUSE)
     ids.reverse()
@@ -987,7 +994,8 @@ def staff_listing(sess, st, have):
 def fresh_state():
     return {"ver": STATE_VER, "queue": [], "seen": {}, "seen_at": {},
             "published": {}, "fps": {}, "jam_list": [], "jf_list": [], "st_list": [],
-            "turn": "am", "last_site": "", "recent": []}
+            "turn": "am", "last_site": "", "recent": [],
+            "daily": {}, "last_pub": {}}
 
 def load():
     try:
@@ -1082,7 +1090,7 @@ def jf_listing(sess, st, have):
             print("  jf՝ էջը դատարկ է կամ կրկնում է նախորդը, կանգ")
             break
         ids.extend(fresh)
-        if not fresh:
+        if not fresh and page >= JF_MIN_PAGES:
             break
         time.sleep(PAUSE)
     ids.reverse()
@@ -1278,18 +1286,23 @@ def collect(sess, st, budget, max_new=None):
 # ---------------------------------------------------------------- հրապարակում
 
 def send(sess, text):
+    """Վերադարձնում է (ok, status, description)"""
     try:
         r = sess.post("https://api.telegram.org/bot%s/sendMessage" % TOKEN,
                       data={"chat_id": CHANNEL, "text": text, "parse_mode": "HTML",
                             "disable_web_page_preview": "true"}, timeout=40)
         if r.ok:
             print("telegram՝ ok")
-        else:
-            print("telegram սխալ՝", r.status_code, r.text[:300])
-        return r.ok
+            return True, 200, ""
+        try:
+            desc = r.json().get("description", "")
+        except Exception:
+            desc = r.text[:200]
+        print("telegram սխալ՝", r.status_code, desc[:300])
+        return False, r.status_code, desc
     except Exception as e:
-        print("telegram սխալ", type(e).__name__)
-        return False
+        print("telegram սխալ (ցանց)", type(e).__name__)
+        return False, None, type(e).__name__
 
 def conflict(info, recent):
     """Նման է արդյո՞ք հայտարարությունը վերջերս հրապարակվածներին"""
@@ -1325,8 +1338,10 @@ def pick(st):
 def publish(sess, st):
     fails = 0
     while st["queue"] and fails < MAX_FAILS:
-        item = st["queue"].pop(pick(st))    # հերթից հանվում է անմիջապես, նոր փորձ չկա
-        if send(sess, item["text"]):
+        idx = pick(st)
+        item = st["queue"].pop(idx)
+        ok, status, desc = send(sess, item["text"])
+        if ok:
             now = time.time()
             st["published"][item["id"]] = now
             st["fps"][item.get("fp") or fp_of(item["text"])] = now
@@ -1335,13 +1350,25 @@ def publish(sess, st):
             co, ind, tk = item_info(item)
             st["recent"] = (st.get("recent", []) + [{"co": co, "ind": ind, "tk": tk}])[-RECENT_KEEP:]
             st["last_site"] = item["site"]
+            st["last_pub"] = {"t": now, "id": item["id"], "site": item["site"]}
+            bump("հրապարակված")
             save(st)
             print("հրապարակված՝", item["id"], item["site"])
             return True
-        mark_seen(st, item["id"])
-        fails += 1
+        if status == 400 and any(k in desc.lower() for k in ITEM_ERRORS):
+            # խնդիրը հենց այս գրառման մեջ է. հայտարարությունը հեռացվում է, նոր փորձ չկա
+            mark_seen(st, item["id"])
+            bump("telegram սխալ՝ գրառման մեջ (հեռացվեց)")
+            fails += 1
+            save(st)
+            print("  գրառման մեջ սխալ, հեռացվեց հերթից՝", item["id"], item["site"])
+            continue
+        # ընդհանուր սխալ (token, իրավունք, չաթ, սահմանափակում, ցանց). հայտարարությունը մնում է հերթում
+        st["queue"].insert(idx, item)
+        bump("telegram սխալ՝ %s" % (status or "ցանց"))
         save(st)
-        print("  չհրապարակվեց, հեռացվեց հերթից՝", item["id"], item["site"])
+        print("  ՈՒՇԱԴՐՈՒԹՅՈՒՆ՝ Telegram-ը չընդունեց (%s), հայտարարությունները մնում են հերթում" % (status or "ցանց"))
+        return False
     if not st["queue"]:
         print("ուշադրություն՝ հերթը դատարկ է, ոչինչ չհրապարակվեց")
     return False
@@ -1351,6 +1378,29 @@ def print_stats():
         print("հաշվարկ.")
         for k in sorted(STATS):
             print("   ", k, "=", STATS[k])
+
+def flush_stats(st):
+    """Այս վազքի թվերը ավելացվում են օրվա ընդհանուր թվերին (պահվում է 5 օր)"""
+    daily = st.setdefault("daily", {})
+    cur = daily.setdefault(time.strftime("%Y-%m-%d", local_now()), {})
+    for k, v in STATS.items():
+        cur[k] = cur.get(k, 0) + v
+    for old in sorted(daily)[:-5]:
+        daily.pop(old, None)
+
+def print_daily(st):
+    daily = st.get("daily", {})
+    print("ամփոփում (օրը՝ ըստ Երևանի ժամի).")
+    for day in sorted(daily, reverse=True)[:2]:
+        items = sorted(daily[day].items())
+        print("   ", day, "|", ", ".join("%s=%d" % (k, v) for k, v in items) if items else "դատարկ")
+    lp = st.get("last_pub") or {}
+    if lp.get("t"):
+        when = time.strftime("%d.%m %H:%M", time.gmtime(lp["t"] + TZ_OFFSET * 3600))
+        print("վերջին հրապարակումը՝", when, "(%.1f ժամ առաջ)" % ((time.time() - lp["t"]) / 3600.0),
+              lp.get("site", ""), lp.get("id", ""))
+    else:
+        print("վերջին հրապարակումը՝ դեռ չկա")
 
 
 # ---------------------------------------------------------------- main
@@ -1385,6 +1435,9 @@ def main():
     if publish_window() and not had_queue and st["queue"]:
         publish(sess, st)
     print_stats()
+    flush_stats(st)
+    save(st)
+    print_daily(st)
     print("վերջ. հերթում՝", len(st["queue"]))
 
 if __name__ == "__main__":
