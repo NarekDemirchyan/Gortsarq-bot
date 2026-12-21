@@ -12,6 +12,7 @@
   * եթե Telegram-ը չընդունեց հենց այդ գրառումը (HTML սխալ), նոր փորձ չկա, հայտարարությունը հեռացվում է
   * եթե Telegram-ի ընդհանուր սխալ է (token, իրավունք, չաթ, սահմանափակում, ցանց), հայտարարությունը մնում է հերթում
   * եթե մի կայքում նոր հայտարարություն չկա, հրապարակվում է մյուսից
+  * նմանատիպ հայտարարությունները իրար հետևից չեն գալիս (HOLD_MINUTES րոպե սպասում է)
 """
 import os, re, sys, json, html, time
 import requests
@@ -60,6 +61,8 @@ AVOID_COMPANY = 6       # նույն ընկերությունը չի կրկնվ�
 AVOID_TITLE   = 3       # նույն վերնագրի առաջին բառը («Ոսկերիչ ...») չի կրկնվում վերջին 3-ի մեջ
 MAX_SAME_IND  = 2       # նույն ոլորտից իրար հետևից առավելագույնը 2
 RECENT_KEEP   = 10
+HOLD_MINUTES  = 90      # եթե մնացած բոլոր հայտարարությունները նման են վերջերս հրապարակվածներին,
+                        # վերջին հրապարակումից այսքան րոպե սպասում է (հետո հրապարակվում է)
 WAIT_429  = 20
 TRIES_429 = 2
 
@@ -352,8 +355,8 @@ def field(block, label):
         return ""
     tail = block[m.end():m.end() + 300]
     vals = []
-    for line in tail.split("\n")[:4]:
-        line = clean(line)
+    for raw in tail.split("\n")[:4]:
+        line = clean(raw)
         if not line:
             continue
         if any(line.startswith(x) for x in FIELDS) or line.startswith("Հեռ"):
@@ -361,9 +364,10 @@ def field(block, label):
         if DATE_ANY.search(line) or DAYNUM_RE.match(line):
             break
         vals.append(line)
-        if len(vals) >= 2:
+        # արժեքը շարունակվում է հաջորդ տողում միայն եթե այս տողը վերջանում է ստորակետով
+        if not raw.rstrip().endswith((",", "/")) or len(vals) >= 2:
             break
-    val = clean(" ".join(vals))[:120]
+    val = clean(", ".join(vals))[:120]
     if junk(val):
         return ""
     return val
@@ -1319,7 +1323,8 @@ def conflict(info, recent):
 def pick(st):
     """Կայքերը հերթով՝ job.am → jobfinder → staff.am → job.am ... Կայքի ներսում վերցվում է հերթի
     առաջին այն հայտարարությունը, որը նման չէ վերջերս հրապարակվածներին (նույն ընկերություն,
-    նույն ոլորտից երեք իրար հետևից, նույն վերնագիր)։ Եթե բոլորը նման են, վերցվում է սովորականը։"""
+    նույն ոլորտից երեք իրար հետևից, նույն վերնագիր)։ Եթե բոլորը նման են, վերջին հրապարակումից
+    HOLD_MINUTES րոպե սպասում է (None), հետո վերցվում է սովորականը։"""
     q = st["queue"]
     last = st.get("last_site")
     recent = st.get("recent", [])
@@ -1329,6 +1334,10 @@ def pick(st):
         for i, it in enumerate(q):
             if it.get("site") == site and not conflict(item_info(it), recent):
                 return i
+    # Բոլորը նման են վերջերս հրապարակվածներին
+    lp = (st.get("last_pub") or {}).get("t", 0)
+    if q and time.time() - lp < HOLD_MINUTES * 60:
+        return None                         # սպասում է, որ նմանատիպերը իրար հետևից չգան
     for site in order:
         for i, it in enumerate(q):
             if it.get("site") == site:
@@ -1339,6 +1348,10 @@ def publish(sess, st):
     fails = 0
     while st["queue"] and fails < MAX_FAILS:
         idx = pick(st)
+        if idx is None:
+            bump("սպասում՝ նման է վերջերս հրապարակվածին")
+            print("  հերթի բոլոր հայտարարությունները նման են վերջերս հրապարակվածներին, սպասում է (%d րոպե)" % HOLD_MINUTES)
+            return False
         item = st["queue"].pop(idx)
         ok, status, desc = send(sess, item["text"])
         if ok:
