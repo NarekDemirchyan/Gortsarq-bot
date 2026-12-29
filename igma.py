@@ -76,6 +76,9 @@ EXCLUDE = ("անշարժ", "աշխատանք", "ծառայ", "տրանսպորտ
            "недвижим", "транспорт", "автомобил", "работа", "услуг",
            "аренд", "прокат")
 
+NOT_FOUND = ("не смогли найти то, что вы искали", "страница не найдена",
+             "page not found", "էջը չի գտնվել")
+
 SIM = ("Նմանատիպ", "Похожие", "Similar", "Այլ հայտարարություն", "Igma.am app")
 
 DESC_HEAD = ("## Նկարագրություն", "## Описание")
@@ -318,6 +321,10 @@ def get_items(sess, st, deadline):
                 crawl["pos"][cat] = 0
                 crawl["fail"][cat] = 0
             elif state == "fail":
+                if not site_up(sess):
+                    print("  կայքը չի բացվում, հավաքումը կշարունակվի հաջորդ անգամ")
+                    by_cat[cat] = list(found.values())
+                    break
                 crawl["fail"][cat] = crawl["fail"].get(cat, 0) + 1
                 crawl["pos"][cat] = 0 if crawl["fail"][cat] >= 3 else nxt
             else:
@@ -411,6 +418,10 @@ def item_data(sess, path):
     md = fetch(sess, BASE + path)
     if not md:
         return None
+
+    if any(x in md.lower() for x in NOT_FOUND):
+        print("  ջնջված է (էջը չի գտնվել):", path)
+        return {"gone": True}
 
     md = cut_similar(md)
 
@@ -594,6 +605,9 @@ def make_caption(sess, d):
         desc_out.append(s)
         total += len(s)
 
+    if not head and not desc_out and not spec_lines:
+        return ""
+
     phone = ["Телефон: " + d["phone"]] if d.get("phone") else []
     blocks = [[head] if head else [], meta, spec_lines, desc_out, phone]
 
@@ -746,6 +760,10 @@ def publish_one(sess, st, e, now):
         st["seen"][path] = True
         return "dropcard"
 
+    if d.get("gone"):
+        st["seen"][path] = True
+        return "dropcard"
+
     prev = st["published"].get(path)
     stamp = d.get("stamp") or ""
     if prev and stamp_of(stamp) <= stamp_of(prev):
@@ -829,7 +847,7 @@ def recheck(sess, st, deadline):
             d = item_data(sess, path)
         except Exception:
             d = None
-        if not d:
+        if not d or d.get("gone"):
             continue
         stamp = d.get("stamp") or ""
         prev = st["published"].get(path) or ""
