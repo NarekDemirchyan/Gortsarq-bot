@@ -346,12 +346,25 @@ def get_items(sess, st, deadline):
         by_cat[cat] = list(found.values())
     return by_cat, "top"
 
+def norm_phone(digits):
+    """Վերադարձնում է միայն ամբողջական հայկական համար, թերին՝ դատարկ։"""
+    if len(digits) == 11 and digits.startswith("374") and digits[3] != "0":
+        return "+" + digits
+    if len(digits) == 9 and digits.startswith("0"):
+        return "+374" + digits[1:]
+    if len(digits) == 8 and digits[0] != "0":
+        return "+374" + digits
+    return ""
+
 def find_phone(md):
     for line in md.split("\n"):
         if "եռախոս" in line or "телефон" in line.lower():
-            digits = "".join(ch for ch in line if ch.isdigit() or ch == "+")
-            if 8 <= len(digits) <= 15:
-                return digits
+            tail = re.split(r"եռախոս\S*|телефон\S*", line, maxsplit=1, flags=re.I)[-1]
+            if re.search(r"[xх*\u2022#_]", tail, re.I):
+                continue
+            ph = norm_phone(re.sub(r"\D", "", tail))
+            if ph:
+                return ph
     return ""
 
 def get_specs(md):
